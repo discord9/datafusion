@@ -141,6 +141,20 @@ async fn merge() -> Result<()> {
     .await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn rule_sequence() -> Result<()> {
+    run_suite(
+        &suites::rule_sequence::RuleSequenceFuzzer,
+        RunConfig {
+            run_seed: None,
+            max_cases: None,
+            time_limit: Some(Duration::from_secs(10)),
+            cases_per_dataset: 50,
+        },
+    )
+    .await
+}
+
 async fn run_suite<T: FuzzTest>(test: &T, config: RunConfig) -> Result<()> {
     let stats = run(test, config).await?;
     eprintln!(

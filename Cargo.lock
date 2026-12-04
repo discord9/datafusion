@@ -2442,6 +2442,7 @@ dependencies = [
  "datafusion-datasource",
  "datafusion-execution",
  "datafusion-expr",
+ "datafusion-physical-optimizer",
  "datafusion-physical-plan",
  "futures",
  "half",
