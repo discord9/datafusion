@@ -7,8 +7,16 @@
 //! and with a seeded permutation of the rules between the anchor rules, then
 //! compares the results.
 //!
-//! Generated queries always order by a total-order key before `LIMIT`, so the
-//! rows they return are fully determined by the data and the query alone.
+//! Two oracles cover the generated queries:
+//!
+//! - A query that orders by a total-order key before `LIMIT`, or that has no
+//!   `LIMIT` at all, returns rows that are fully determined by the data and the
+//!   query, so both runs must agree on the sorted row multiset.
+//! - A query with an unordered `LIMIT`/`OFFSET` returns an arbitrary subset, but
+//!   the number of rows is deterministic: both runs must agree on the count, and
+//!   the count must be `min(n, rows)` (`max(0, min(n, rows - k))` with an
+//!   `OFFSET`). This is the oracle that catches a query-wide `LIMIT` degraded to
+//!   a per-partition fetch, which leaves every row valid but returns too many.
 //!
 //! [`PhysicalOptimizer`]: datafusion_physical_optimizer::optimizer::PhysicalOptimizer
 
@@ -17,7 +25,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::Arc;
 
-use arrow::array::{Int32Array, StringArray};
+use arrow::array::{Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::array_value_to_string;
@@ -55,6 +63,9 @@ pub(crate) struct RuleSequenceFuzzer;
 pub(crate) struct RuleSequenceDataset {
     dataset_seed: u64,
     state: SessionState,
+    /// `SELECT count(*) FROM t1`, counted once per dataset; the count oracle
+    /// needs it for its expectation.
+    t1_rows: usize,
 }
 
 impl FuzzTest for RuleSequenceFuzzer {
@@ -68,51 +79,79 @@ impl FuzzTest for RuleSequenceFuzzer {
         &self,
         dataset_seed: u64,
     ) -> impl Future<Output = Result<Self::Dataset>> {
-        std::future::ready(dataset(dataset_seed))
+        dataset(dataset_seed)
     }
 
     async fn run_case(&self, dataset: &Self::Dataset, case_seed: u64) -> Result<()> {
         let mut rng = StdRng::seed_from_u64(case_seed);
-        let sql = random_sql(&mut rng);
+        let query = random_query(&mut rng);
+        let details = CaseDetails {
+            dataset_seed: dataset.dataset_seed,
+            case_seed,
+            oracle: query.oracle.kind(),
+            sql: &query.sql,
+        };
 
-        let default = run_query(dataset, None, &sql).await.map_err(|error| {
-            case_failure(dataset, case_seed, &sql, "default rule order", error)
-        })?;
+        let default = run_query(dataset, None, &query.sql)
+            .await
+            .map_err(|error| case_failure(&details, "default rule order", error))?;
 
         let rules = shuffled_rules(&mut rng)?;
         let rule_order = rule_order(&rules);
-        let shuffled = run_query(dataset, Some(rules), &sql)
+        let shuffled = run_query(dataset, Some(rules), &query.sql)
             .await
-            .map_err(|error| {
-                case_failure(dataset, case_seed, &sql, &rule_order, error)
-            })?;
+            .map_err(|error| case_failure(&details, &rule_order, error))?;
 
         check_plan_tree_sanity(&shuffled.plan, &dataset.state.config_options().optimizer)
-            .map_err(|error| {
-                case_failure(dataset, case_seed, &sql, &rule_order, error)
-            })?;
+            .map_err(|error| case_failure(&details, &rule_order, error))?;
 
-        if default.rows != shuffled.rows {
-            return Err(internal_datafusion_err!(
-                "reordering the physical optimizer rules changed the results\n{}\n\
-                 rule order: {rule_order}\n\n{}",
-                CaseDetails {
-                    dataset_seed: dataset.dataset_seed,
-                    case_seed,
-                    sql: &sql,
-                },
-                plan_difference(&default, &shuffled)
-            ));
+        match &query.oracle {
+            Oracle::RowMultiset => {
+                if default.rows != shuffled.rows {
+                    return Err(mismatch(
+                        "reordering the physical optimizer rules changed the results",
+                        &details,
+                        &rule_order,
+                        &multiset_report(&default, &shuffled),
+                    ));
+                }
+            }
+            Oracle::RowCount(count) => {
+                let source_rows = match &count.source {
+                    CountSource::TableT1 => dataset.t1_rows,
+                    CountSource::Query(sql) => count_rows(&dataset.state, sql)
+                        .await
+                        .map_err(|error| case_failure(&details, &rule_order, error))?,
+                };
+                let default_count = default.rows.len();
+                let shuffled_count = shuffled.rows.len();
+                let expected = count.expected(source_rows);
+                if default_count != expected || shuffled_count != expected {
+                    let headline = if default_count == shuffled_count {
+                        "the row count of an unordered LIMIT/OFFSET does not match \
+                         the expected count"
+                    } else {
+                        "reordering the physical optimizer rules changed the row count \
+                         of an unordered LIMIT/OFFSET"
+                    };
+                    return Err(mismatch(
+                        headline,
+                        &details,
+                        &rule_order,
+                        &count_report(&default, &shuffled, count, source_rows),
+                    ));
+                }
+            }
         }
         Ok(())
     }
 }
 
 /// Builds the tables once; every case in the dataset reuses this state.
-fn dataset(dataset_seed: u64) -> Result<RuleSequenceDataset> {
+async fn dataset(dataset_seed: u64) -> Result<RuleSequenceDataset> {
     let mut rng = StdRng::seed_from_u64(dataset_seed);
-    let (t1, t1_rows) = random_t1(&mut rng)?;
-    let t2 = random_t2(&mut rng, t1_rows)?;
+    let (t1, t1_id_bound) = random_t1(&mut rng)?;
+    let t2 = random_t2(&mut rng, t1_id_bound)?;
 
     let state = SessionStateBuilder::new().with_default_features().build();
     let ctx = SessionContext::new_with_state(state);
@@ -121,9 +160,12 @@ fn dataset(dataset_seed: u64) -> Result<RuleSequenceDataset> {
         ctx.register_table(name, Arc::new(MemTable::try_new(schema, partitions)?))?;
     }
 
+    let state = ctx.state();
+    let t1_rows = count_rows(&state, "SELECT count(*) FROM t1").await?;
     Ok(RuleSequenceDataset {
         dataset_seed,
-        state: ctx.state(),
+        state,
+        t1_rows,
     })
 }
 
@@ -131,6 +173,7 @@ fn dataset(dataset_seed: u64) -> Result<RuleSequenceDataset> {
 struct CaseDetails<'a> {
     dataset_seed: u64,
     case_seed: u64,
+    oracle: &'a str,
     sql: &'a str,
 }
 
@@ -138,30 +181,88 @@ impl fmt::Display for CaseDetails<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "dataset seed: {}\ncase seed: {}\nsql: {}",
-            self.dataset_seed, self.case_seed, self.sql
+            "dataset seed: {}\ncase seed: {}\noracle: {}\nsql: {}",
+            self.dataset_seed, self.case_seed, self.oracle, self.sql
         )
     }
 }
 
 fn case_failure(
-    dataset: &RuleSequenceDataset,
-    case_seed: u64,
-    sql: &str,
+    details: &CaseDetails<'_>,
     rule_order: &str,
     error: DataFusionError,
 ) -> DataFusionError {
     DataFusionError::Context(
         format!(
-            "reordered physical optimizer rules failed\n{}\nrule order: {rule_order}",
-            CaseDetails {
-                dataset_seed: dataset.dataset_seed,
-                case_seed,
-                sql,
-            }
+            "reordered physical optimizer rules failed\n{details}\nrule order: {rule_order}"
         ),
         Box::new(error),
     )
+}
+
+fn mismatch(
+    headline: &str,
+    details: &CaseDetails<'_>,
+    rule_order: &str,
+    body: &str,
+) -> DataFusionError {
+    internal_datafusion_err!("{headline}\n{details}\nrule order: {rule_order}\n\n{body}")
+}
+
+/// A generated query and the oracle that decides whether both runs agree.
+struct Query {
+    sql: String,
+    oracle: Oracle,
+}
+
+impl Query {
+    /// A query whose result rows are fully determined by the data and the query.
+    fn multiset(sql: String) -> Self {
+        Self {
+            sql,
+            oracle: Oracle::RowMultiset,
+        }
+    }
+}
+
+/// How a case compares the two executions.
+enum Oracle {
+    /// Every result row is determined, so the sorted row multisets must match.
+    RowMultiset,
+    /// `LIMIT`/`OFFSET` without a total ordering: which rows come back is
+    /// arbitrary, but how many come back is not.
+    RowCount(CountExpectation),
+}
+
+impl Oracle {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::RowMultiset => "row multiset (total order, or no LIMIT)",
+            Self::RowCount(_) => "row count (unordered LIMIT/OFFSET)",
+        }
+    }
+}
+
+/// The `LIMIT`/`OFFSET` of a count case, and how to count the rows they apply to.
+struct CountExpectation {
+    limit: usize,
+    offset: usize,
+    source: CountSource,
+}
+
+impl CountExpectation {
+    /// `min(limit, rows - offset)`, and never negative.
+    fn expected(&self, source_rows: usize) -> usize {
+        source_rows.saturating_sub(self.offset).min(self.limit)
+    }
+}
+
+/// The relation the `LIMIT`/`OFFSET` applies to.
+enum CountSource {
+    /// The unfiltered `t1`, counted once per dataset.
+    TableT1,
+    /// A filtered or combined relation, counted once per case.
+    Query(String),
 }
 
 /// One query's plan and its results as a sorted row multiset.
@@ -171,7 +272,7 @@ struct Execution {
     rows: Vec<String>,
 }
 
-fn plan_difference(default: &Execution, shuffled: &Execution) -> String {
+fn multiset_report(default: &Execution, shuffled: &Execution) -> String {
     let first_difference = default
         .rows
         .iter()
@@ -185,12 +286,36 @@ fn plan_difference(default: &Execution, shuffled: &Execution) -> String {
         None => "one result is a prefix of the other".to_string(),
     };
     format!(
-        "{} rows in default order, {} rows in reordered order\n{rows}\n\n\
-         default rule order plan:\n{}\nreordered rule plan:\n{}",
+        "{} rows in default order, {} rows in reordered order\n{rows}\n\n{}",
         default.rows.len(),
         shuffled.rows.len(),
-        default.plan_text,
-        shuffled.plan_text
+        plans(default, shuffled)
+    )
+}
+
+fn count_report(
+    default: &Execution,
+    shuffled: &Execution,
+    count: &CountExpectation,
+    source_rows: usize,
+) -> String {
+    format!(
+        "default count: {}\nreordered count: {}\nexpected count: {} \
+         (LIMIT {}, OFFSET {}, {} rows entering the LIMIT)\n\n{}",
+        default.rows.len(),
+        shuffled.rows.len(),
+        count.expected(source_rows),
+        count.limit,
+        count.offset,
+        source_rows,
+        plans(default, shuffled)
+    )
+}
+
+fn plans(default: &Execution, shuffled: &Execution) -> String {
+    format!(
+        "default rule order plan:\n{}\nreordered rule plan:\n{}",
+        default.plan_text, shuffled.plan_text
     )
 }
 
@@ -215,6 +340,27 @@ async fn run_query(
         plan_text,
         rows: sorted_rows(&batches)?,
     })
+}
+
+/// Runs `SELECT count(*) ...` and returns the count.
+async fn count_rows(state: &SessionState, sql: &str) -> Result<usize> {
+    let ctx = SessionContext::new_with_state(state.clone());
+    let batches = ctx.sql(sql).await?.collect().await?;
+    let mut rows = 0;
+    for batch in batches {
+        let counts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| {
+                internal_datafusion_err!("expected count(*) to yield Int64")
+            })?;
+        for &count in counts.values().iter() {
+            rows += usize::try_from(count)
+                .map_err(|_| internal_datafusion_err!("expected count(*) >= 0"))?;
+        }
+    }
+    Ok(rows)
 }
 
 fn sorted_rows(batches: &[RecordBatch]) -> Result<Vec<String>> {
@@ -268,13 +414,15 @@ fn rule_order(rules: &[Arc<dyn PhysicalOptimizerRule + Send + Sync>]) -> String 
         .join(", ")
 }
 
-fn random_sql(rng: &mut StdRng) -> String {
-    match rng.random_range(0..5) {
-        0 => projection_sql(rng),
-        1 => aggregate_sql(rng),
-        2 => join_sql(rng),
-        3 => union_sql(rng),
-        4 => subquery_sql(rng),
+fn random_query(rng: &mut StdRng) -> Query {
+    match rng.random_range(0..7) {
+        0 => Query::multiset(projection_sql(rng)),
+        1 => Query::multiset(aggregate_sql(rng)),
+        2 => Query::multiset(join_sql(rng)),
+        3 => Query::multiset(union_sql(rng)),
+        4 => Query::multiset(subquery_sql(rng)),
+        5 => unordered_limit_sql(rng),
+        6 => unordered_union_limit_sql(rng),
         _ => unreachable!(),
     }
 }
@@ -358,6 +506,69 @@ fn subquery_sql(rng: &mut StdRng) -> String {
     sql
 }
 
+/// `SELECT <cols> FROM t1 [WHERE <pred>] LIMIT n [OFFSET k]`, without ordering.
+/// The rows are arbitrary; the count is `min(n, rows)` (see [`CountExpectation`]).
+fn unordered_limit_sql(rng: &mut StdRng) -> Query {
+    let mut sql = format!("SELECT {} FROM t1", columns(rng, &["a", "b", "c"]));
+    let filter = t1_filter(rng);
+    let source = match &filter {
+        Some(filter) => {
+            CountSource::Query(format!("SELECT count(*) FROM t1 WHERE {filter}"))
+        }
+        None => CountSource::TableT1,
+    };
+    push_filter(&mut sql, filter);
+
+    let (limit, offset) = unordered_limit_offset(rng);
+    sql.push_str(&limit_offset_clause(limit, offset));
+    Query {
+        sql,
+        oracle: Oracle::RowCount(CountExpectation {
+            limit,
+            offset,
+            source,
+        }),
+    }
+}
+
+/// `SELECT <cols> FROM t1 UNION ALL SELECT <cols> FROM t2 LIMIT n`, without
+/// ordering. The `LIMIT` applies to the union of both (multi-partition) inputs.
+fn unordered_union_limit_sql(rng: &mut StdRng) -> Query {
+    // Both branches must project the same number of distinct columns, so take a
+    // shuffled prefix of each table's column list.
+    let width = rng.random_range(1..=2);
+    let mut t1_available = ["a", "b"];
+    let mut t2_available = ["a", "d"];
+    t1_available.shuffle(rng);
+    t2_available.shuffle(rng);
+    let t1_columns = t1_available[..width].join(", ");
+    let t2_columns = t2_available[..width].join(", ");
+    let t1_filter = t1_filter(rng);
+    let t2_filter = t2_filter(rng);
+
+    let mut sql = format!("SELECT {t1_columns} FROM t1");
+    push_filter(&mut sql, t1_filter.clone());
+    let _ = write!(sql, " UNION ALL SELECT {t2_columns} FROM t2");
+    push_filter(&mut sql, t2_filter.clone());
+
+    let mut count_sql = format!("SELECT count(*) FROM (SELECT {t1_columns} FROM t1");
+    push_filter(&mut count_sql, t1_filter);
+    let _ = write!(count_sql, " UNION ALL SELECT {t2_columns} FROM t2");
+    push_filter(&mut count_sql, t2_filter);
+    count_sql.push_str(") AS u");
+
+    let (limit, offset) = unordered_limit_offset(rng);
+    sql.push_str(&limit_offset_clause(limit, offset));
+    Query {
+        sql,
+        oracle: Oracle::RowCount(CountExpectation {
+            limit,
+            offset,
+            source: CountSource::Query(count_sql),
+        }),
+    }
+}
+
 fn push_filter(sql: &mut String, filter: Option<String>) {
     if let Some(filter) = filter {
         sql.push_str(" WHERE ");
@@ -413,9 +624,32 @@ fn limit_clause(rng: &mut StdRng) -> String {
     }
 }
 
+/// Limits for the count oracle. They include values above the smaller tables'
+/// row counts, so the expectation also covers the clamped cases.
+fn unordered_limit_offset(rng: &mut StdRng) -> (usize, usize) {
+    const LIMITS: [usize; 6] = [1, 2, 3, 7, 50, 1000];
+    const OFFSETS: [usize; 4] = [1, 2, 5, 500];
+    let limit = LIMITS[rng.random_range(0..LIMITS.len())];
+    let offset = if rng.random_bool(0.5) {
+        0
+    } else {
+        OFFSETS[rng.random_range(0..OFFSETS.len())]
+    };
+    (limit, offset)
+}
+
+fn limit_offset_clause(limit: usize, offset: usize) -> String {
+    if offset == 0 {
+        format!(" LIMIT {limit}")
+    } else {
+        format!(" LIMIT {limit} OFFSET {offset}")
+    }
+}
+
 /// Builds `t1(a, b, c)`. `a` is unique, `b` and `c` have nulls and repeats.
 ///
-/// Returns the partitions and the number of rows, so `t2.a` can reference them.
+/// Returns the partitions and the first unused `a` value, so `t2.a` can
+/// reference them.
 fn random_t1(rng: &mut StdRng) -> Result<(Vec<Vec<RecordBatch>>, i32)> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int32, false),
@@ -461,7 +695,7 @@ fn random_t1(rng: &mut StdRng) -> Result<(Vec<Vec<RecordBatch>>, i32)> {
 
 /// Builds `t2(a, d)`. `d` is unique and outside the `t1.a` range, `a`
 /// references `t1.a` values and has nulls.
-fn random_t2(rng: &mut StdRng, t1_rows: i32) -> Result<Vec<Vec<RecordBatch>>> {
+fn random_t2(rng: &mut StdRng, t1_id_bound: i32) -> Result<Vec<Vec<RecordBatch>>> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int32, true),
         Field::new("d", DataType::Int32, false),
@@ -475,7 +709,7 @@ fn random_t2(rng: &mut StdRng, t1_rows: i32) -> Result<Vec<Vec<RecordBatch>>> {
                 if rng.random_bool(0.1) {
                     None
                 } else {
-                    Some(rng.random_range(0..t1_rows))
+                    Some(rng.random_range(0..t1_id_bound))
                 }
             })
             .collect();
