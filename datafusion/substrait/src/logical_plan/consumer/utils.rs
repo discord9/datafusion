@@ -10,7 +10,8 @@ use datafusion::common::{
 };
 use datafusion::logical_expr::expr::Sort;
 use datafusion::logical_expr::{Cast, Expr, ExprSchemable};
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use substrait::proto::SortField;
 use substrait::proto::sort_field::SortDirection;
@@ -216,18 +217,16 @@ pub(super) fn make_renamed_schema(
     dfs_names: &Vec<String>,
 ) -> datafusion::common::Result<DFSchema> {
     let mut name_idx = 0;
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    let mut qualifiers = Vec::with_capacity(schema.fields().len());
+    let mut keep_qualifier = Vec::with_capacity(schema.fields().len());
 
-    let (qualifiers, fields): (_, Vec<Field>) = schema
-        .iter()
-        .enumerate()
-        .map(|(field_idx, (q, f))| {
-            let renamed_f =
-                rename_field(f.as_ref(), dfs_names, field_idx, &mut name_idx)?;
-            Ok((q.cloned(), renamed_f))
-        })
-        .collect::<datafusion::common::Result<Vec<_>>>()?
-        .into_iter()
-        .unzip();
+    for (field_idx, (qualifier, field)) in schema.iter().enumerate() {
+        let renamed = rename_field(field.as_ref(), dfs_names, field_idx, &mut name_idx)?;
+        keep_qualifier.push(field.name() == renamed.name());
+        qualifiers.push(qualifier.cloned());
+        fields.push(renamed);
+    }
 
     if name_idx != dfs_names.len() {
         return substrait_err!(
@@ -235,6 +234,67 @@ pub(super) fn make_renamed_schema(
             name_idx,
             dfs_names.len()
         );
+    }
+
+    let mut first_index = HashMap::<&str, usize>::new();
+    let mut duplicate_groups = BTreeMap::<usize, Vec<usize>>::new();
+    for (index, field) in fields.iter().enumerate() {
+        match first_index.entry(field.name().as_str()) {
+            Entry::Vacant(entry) => {
+                entry.insert(index);
+            }
+            Entry::Occupied(entry) => {
+                let first = *entry.get();
+                duplicate_groups
+                    .entry(first)
+                    .or_insert_with(|| vec![first])
+                    .push(index);
+            }
+        }
+    }
+
+    for (index, field) in fields.iter().enumerate() {
+        let is_duplicate = first_index
+            .get(field.name().as_str())
+            .is_some_and(|first| duplicate_groups.contains_key(first));
+        if !is_duplicate && !keep_qualifier[index] {
+            qualifiers[index] = None;
+        }
+    }
+    drop(first_index);
+    drop(keep_qualifier);
+
+    let mut synthetic_qualifier_index = 0;
+    let mut used_tables = None;
+    for indexes in duplicate_groups.values() {
+        for (position, &index) in indexes.iter().enumerate() {
+            let needs_synthetic = match qualifiers[index].as_ref() {
+                None => true,
+                Some(candidate) => indexes[..position].iter().any(|&previous| {
+                    qualifiers[previous]
+                        .as_ref()
+                        .is_some_and(|q| q.resolved_eq(candidate))
+                }),
+            };
+            if !needs_synthetic {
+                continue;
+            }
+            let used_tables = used_tables.get_or_insert_with(|| {
+                qualifiers
+                    .iter()
+                    .flatten()
+                    .map(|qualifier| qualifier.table().to_owned())
+                    .collect::<HashSet<_>>()
+            });
+            let synthetic = loop {
+                let candidate = format!("__substrait_root_{synthetic_qualifier_index}");
+                synthetic_qualifier_index += 1;
+                if used_tables.insert(candidate.clone()) {
+                    break TableReference::bare(candidate);
+                }
+            };
+            qualifiers[index] = Some(synthetic);
+        }
     }
 
     DFSchema::from_field_specific_qualified_schema(
@@ -247,15 +307,15 @@ pub(super) fn make_renamed_schema(
 /// This includes the top-level (column) name, which will be renamed through aliasing if needed,
 /// as well as nested names (if the expression produces any struct types), which will be renamed
 /// through casting if needed.
-pub(super) fn rename_expressions(
+pub(super) fn rename_expressions<'a>(
     exprs: impl IntoIterator<Item = Expr>,
     input_schema: &DFSchema,
-    new_schema_fields: &[Arc<Field>],
+    new_schema_fields: impl IntoIterator<Item = (Option<&'a TableReference>, &'a Arc<Field>)>,
 ) -> datafusion::common::Result<Vec<Expr>> {
     exprs
         .into_iter()
         .zip(new_schema_fields)
-        .map(|(old_expr, new_field)| {
+        .map(|(old_expr, (new_qualifier, new_field))| {
             // Check if type (i.e. nested struct field names) match, use Cast to rename if needed
             let new_expr = if &old_expr.get_type(input_schema)? != new_field.data_type() {
                 Expr::Cast(Cast::new(
@@ -265,11 +325,11 @@ pub(super) fn rename_expressions(
             } else {
                 old_expr
             };
-            // Alias column if needed to fix the top-level name
-            match &new_expr {
-                // If expr is a column reference, alias_if_changed would cause an aliasing if the old expr has a qualifier
-                Expr::Column(c) if &c.name == new_field.name() => Ok(new_expr),
-                _ => new_expr.alias_if_changed(new_field.name().to_owned()),
+            let (old_qualifier, old_name) = new_expr.qualified_name();
+            if old_qualifier.as_ref() == new_qualifier && old_name == *new_field.name() {
+                Ok(new_expr)
+            } else {
+                Ok(new_expr.alias_qualified(new_qualifier.cloned(), new_field.name()))
             }
         })
         .collect()
@@ -729,6 +789,181 @@ pub(crate) mod tests {
                 false,
             ))
         );
+        Ok(())
+    }
+
+    fn schema_for_root_renaming(qualifiers: &[Option<&str>]) -> Arc<DFSchema> {
+        Arc::new(
+            DFSchema::new_with_metadata(
+                qualifiers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, qualifier)| {
+                        (
+                            qualifier.map(TableReference::parse_str),
+                            Arc::new(Field::new(
+                                format!("field_{index}"),
+                                DataType::Int32,
+                                true,
+                            )),
+                        )
+                    })
+                    .collect(),
+                HashMap::default(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn renamed_root_qualifiers(
+        input_qualifiers: &[Option<&str>],
+        names: &[&str],
+    ) -> Result<Vec<Option<String>>> {
+        let schema = schema_for_root_renaming(input_qualifiers);
+        let names = names.iter().map(|name| (*name).to_string()).collect();
+        let renamed = make_renamed_schema(&schema, &names)?;
+        assert_eq!(
+            renamed
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            names.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        Ok(renamed
+            .iter()
+            .map(|(qualifier, _)| qualifier.map(ToString::to_string))
+            .collect())
+    }
+
+    #[test]
+    fn root_renaming_normalizes_duplicate_qualifiers() -> Result<()> {
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("integers"), None], &["a", "a"])?,
+            [
+                Some("integers".to_string()),
+                Some("__substrait_root_0".to_string())
+            ]
+        );
+        assert_eq!(
+            renamed_root_qualifiers(&[None, None], &["a", "a"])?,
+            [
+                Some("__substrait_root_0".to_string()),
+                Some("__substrait_root_1".to_string())
+            ]
+        );
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("integers"), Some("integers")], &["a", "a"])?,
+            [
+                Some("integers".to_string()),
+                Some("__substrait_root_0".to_string())
+            ]
+        );
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("__substrait_root_0"), None], &["a", "a"])?,
+            [
+                Some("__substrait_root_0".to_string()),
+                Some("__substrait_root_1".to_string())
+            ]
+        );
+
+        assert_eq!(
+            renamed_root_qualifiers(
+                &[Some("s.__substrait_root_0"), Some("s.__substrait_root_0")],
+                &["x", "x"]
+            )?,
+            [
+                Some("s.__substrait_root_0".to_string()),
+                Some("__substrait_root_1".to_string())
+            ]
+        );
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("t"), Some("s.t")], &["x", "x"])?,
+            [
+                Some("t".to_string()),
+                Some("__substrait_root_0".to_string())
+            ]
+        );
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("s.t"), Some("t")], &["x", "x"])?,
+            [
+                Some("s.t".to_string()),
+                Some("__substrait_root_0".to_string())
+            ]
+        );
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("c.s.t"), Some("s.t")], &["x", "x"])?,
+            [
+                Some("c.s.t".to_string()),
+                Some("__substrait_root_0".to_string())
+            ]
+        );
+
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("left"), Some("right")], &["a", "a"])?,
+            [Some("left".to_string()), Some("right".to_string())]
+        );
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("s1.t"), Some("s2.t")], &["x", "x"])?,
+            [Some("s1.t".to_string()), Some("s2.t".to_string())]
+        );
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("c1.s.t"), Some("c2.s.t")], &["x", "x"])?,
+            [Some("c1.s.t".to_string()), Some("c2.s.t".to_string())]
+        );
+
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("integers"), None], &["field_0", "field_1"])?,
+            [Some("integers".to_string()), None]
+        );
+        assert_eq!(
+            renamed_root_qualifiers(&[Some("integers"), None], &["x", "field_1"])?,
+            [None, None]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn root_renaming_columns_resolve_to_own_field() -> Result<()> {
+        let qualifier = TableReference::partial("s", "__substrait_root_0");
+        let schema = Arc::new(DFSchema::new_with_metadata(
+            vec![
+                (
+                    Some(qualifier.clone()),
+                    Arc::new(Field::new("a", DataType::Int32, true)),
+                ),
+                (
+                    Some(qualifier),
+                    Arc::new(Field::new("b", DataType::Int32, true)),
+                ),
+            ],
+            HashMap::default(),
+        )?);
+        let names = vec!["x".to_string(), "x".to_string()];
+        let renamed = make_renamed_schema(&schema, &names)?;
+        assert_eq!(
+            renamed
+                .iter()
+                .map(|(qualifier, field)| (
+                    qualifier.map(ToString::to_string),
+                    field.name().as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (Some("s.__substrait_root_0".to_string()), "x"),
+                (Some("__substrait_root_1".to_string()), "x"),
+            ]
+        );
+
+        for (index, (qualifier, field)) in renamed.iter().enumerate() {
+            let column =
+                datafusion::common::Column::new(qualifier.cloned(), field.name());
+            assert_eq!(
+                renamed.index_of_column(&column)?,
+                index,
+                "column {column} resolved to the wrong field"
+            );
+        }
         Ok(())
     }
 

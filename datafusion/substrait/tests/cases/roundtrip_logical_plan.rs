@@ -1434,6 +1434,47 @@ async fn roundtrip_left_join() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_duplicate_root_names_after_constant_false_left_join() -> Result<()> {
+    let ctx = create_context().await?;
+    let plan = ctx
+        .sql("SELECT data.a, data2.a FROM data LEFT JOIN data2 ON false")
+        .await?
+        .into_optimized_plan()?;
+    let proto = to_substrait_plan(&plan, &ctx.state())?;
+    let root = match proto.relations[0].rel_type.as_ref() {
+        Some(plan_rel::RelType::Root(root)) => root,
+        other => panic!("expected RelRoot, got {other:?}"),
+    };
+    assert_eq!(root.names, ["a", "a"]);
+
+    let roundtripped = from_substrait_plan(&ctx.state(), &proto).await?;
+    roundtripped.schema().check_names()?;
+    assert_eq!(
+        roundtripped
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        ["a", "a"]
+    );
+
+    let actual = DataFrame::new(ctx.state(), roundtripped).collect().await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+",
+            "| a | a |",
+            "+---+---+",
+            "| 1 |   |",
+            "| 3 |   |",
+            "+---+---+",
+        ],
+        &actual
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_left_join_with_same_side_equality() -> Result<()> {
     let ctx = SessionContext::new();
     let sql = "SELECT l.a, l.b, r.a AS ra \

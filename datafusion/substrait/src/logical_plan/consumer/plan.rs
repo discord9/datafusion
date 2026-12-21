@@ -56,6 +56,11 @@ pub async fn from_substrait_plan_with_consumer(
                         if renamed_schema
                             .has_equivalent_names_and_types(plan.schema())
                             .is_ok()
+                            && renamed_schema.iter().zip(plan.schema().iter()).all(
+                                |((renamed_qualifier, _), (plan_qualifier, _))| {
+                                    renamed_qualifier == plan_qualifier
+                                },
+                            )
                         {
                             // Nothing to do if the schema is already equivalent
                             return Ok(plan);
@@ -68,23 +73,22 @@ pub async fn from_substrait_plan_with_consumer(
                                     rename_expressions(
                                         p.expr,
                                         p.input.schema(),
-                                        renamed_schema.fields(),
+                                        renamed_schema.iter(),
                                     )?,
                                     p.input,
                                 )?))
                             }
                             LogicalPlan::Aggregate(a) => {
-                                let (group_fields, expr_fields) =
-                                    renamed_schema.fields().split_at(a.group_expr.len());
+                                let group_expr_len = a.group_expr.len();
                                 let new_group_exprs = rename_expressions(
                                     a.group_expr,
                                     a.input.schema(),
-                                    group_fields,
+                                    renamed_schema.iter().take(group_expr_len),
                                 )?;
                                 let new_aggr_exprs = rename_expressions(
                                     a.aggr_expr,
                                     a.input.schema(),
-                                    expr_fields,
+                                    renamed_schema.iter().skip(group_expr_len),
                                 )?;
                                 Ok(LogicalPlan::Aggregate(Aggregate::try_new(
                                     a.input,
@@ -101,7 +105,7 @@ pub async fn from_substrait_plan_with_consumer(
                                         .iter()
                                         .map(|c| col(c.to_owned())),
                                     plan.schema(),
-                                    renamed_schema.fields(),
+                                    renamed_schema.iter(),
                                 )?,
                                 Arc::new(plan),
                             )?)),
