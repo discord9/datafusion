@@ -3878,3 +3878,118 @@ async fn create_all_type_context() -> Result<SessionContext> {
 
     Ok(ctx)
 }
+
+async fn assert_dictionary_roundtrip(
+    ctx: &SessionContext,
+    plan: &LogicalPlan,
+    column: usize,
+    dictionary_type: &DataType,
+    expected_rows: &str,
+) -> Result<()> {
+    let plan2 = substrait_roundtrip(plan, ctx).await?;
+    for plan in [plan, &plan2] {
+        assert_eq!(plan.schema().field(column).data_type(), dictionary_type);
+        let batches = DataFrame::new(ctx.state(), plan.clone()).collect().await?;
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.column(column).data_type() == dictionary_type)
+        );
+        assert_eq!(batches_to_sort_string(&batches), expected_rows);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_dictionary_column_filter() -> Result<()> {
+    use datafusion::arrow::array::{DictionaryArray, Int32Array, StringArray};
+    use datafusion::arrow::datatypes::Int32Type;
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    let ctx = SessionContext::new();
+    let keys = Int32Array::from(vec![Some(0), Some(1), Some(0), Some(2), None]);
+    let values = Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef;
+    let tag = DictionaryArray::<Int32Type>::try_new(keys, values)?;
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])) as ArrayRef,
+        ),
+        ("tag", Arc::new(tag) as ArrayRef),
+    ])?;
+    ctx.register_batch("dict_data", batch)?;
+
+    let plan = ctx
+        .sql("SELECT id, tag FROM dict_data WHERE tag = 'a' ORDER BY id")
+        .await?
+        .into_optimized_plan()?;
+    let dictionary_type =
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    assert_dictionary_roundtrip(
+        &ctx,
+        &plan,
+        1,
+        &dictionary_type,
+        "+----+-----+\n| id | tag |\n+----+-----+\n| 10 | a   |\n| 30 | a   |\n+----+-----+",
+    )
+    .await
+}
+
+async fn assert_dictionary_scalar_projection_roundtrip(
+    sql: &str,
+    expected_rows: &str,
+) -> Result<()> {
+    let dictionary_type =
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    let ctx = SessionContext::new();
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    assert_dictionary_roundtrip(&ctx, &plan, 0, &dictionary_type, expected_rows).await
+}
+
+#[tokio::test]
+async fn roundtrip_dictionary_scalar_projection() -> Result<()> {
+    assert_dictionary_scalar_projection_roundtrip(
+        "SELECT arrow_cast('a', 'Dictionary(Int32, Utf8)') AS tag",
+        "+-----+\n| tag |\n+-----+\n| a   |\n+-----+",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_null_dictionary_scalar_projection() -> Result<()> {
+    assert_dictionary_scalar_projection_roundtrip(
+        "SELECT arrow_cast(NULL, 'Dictionary(Int32, Utf8)') AS tag",
+        "+-----+\n| tag |\n+-----+\n|     |\n+-----+",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roundtrip_dictionary_non_utc_timestamp_projection_is_unsupported() -> Result<()>
+{
+    use datafusion::logical_expr::Cast;
+
+    let ctx = SessionContext::new();
+    let literal = ScalarValue::Dictionary(
+        Box::new(DataType::Int32),
+        Box::new(ScalarValue::TimestampSecond(Some(0), Some("-05:00".into()))),
+    );
+    let plan = LogicalPlanBuilder::from(LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: true,
+        schema: DFSchemaRef::new(DFSchema::empty()),
+    }))
+    .project(vec![Expr::Cast(Cast::new(
+        Box::new(Expr::Literal(literal, None)),
+        DataType::Date32,
+    ))])?
+    .build()?;
+
+    let err = to_substrait_plan(&plan, &ctx.state()).unwrap_err();
+    assert!(matches!(err, DataFusionError::NotImplemented(_)));
+    assert!(
+        err.strip_backtrace()
+            .starts_with("This feature is not implemented: Unsupported literal:"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
