@@ -194,21 +194,29 @@ pub(crate) fn to_substrait_literal(
             }),
             DEFAULT_TYPE_VARIATION_REF,
         ),
-        ScalarValue::IntervalMonthDayNano(Some(i)) => (
-            LiteralType::IntervalCompound(IntervalCompound {
-                interval_year_to_month: Some(IntervalYearToMonth {
-                    years: i.months / 12,
-                    months: i.months % 12,
+        ScalarValue::IntervalMonthDayNano(Some(i)) => {
+            let total_seconds = i.nanoseconds / NANOSECONDS;
+            let Ok(seconds) = i32::try_from(total_seconds) else {
+                return not_impl_err!(
+                    "Cannot losslessly encode IntervalMonthDayNano with {total_seconds} seconds in Substrait: seconds must fit in i32"
+                );
+            };
+            (
+                LiteralType::IntervalCompound(IntervalCompound {
+                    interval_year_to_month: Some(IntervalYearToMonth {
+                        years: i.months / 12,
+                        months: i.months % 12,
+                    }),
+                    interval_day_to_second: Some(IntervalDayToSecond {
+                        days: i.days,
+                        seconds,
+                        subseconds: i.nanoseconds % NANOSECONDS,
+                        precision_mode: Some(PrecisionMode::Precision(9)), // nanoseconds
+                    }),
                 }),
-                interval_day_to_second: Some(IntervalDayToSecond {
-                    days: i.days,
-                    seconds: (i.nanoseconds / NANOSECONDS) as i32,
-                    subseconds: i.nanoseconds % NANOSECONDS,
-                    precision_mode: Some(PrecisionMode::Precision(9)), // nanoseconds
-                }),
-            }),
-            DEFAULT_TYPE_VARIATION_REF,
-        ),
+                DEFAULT_TYPE_VARIATION_REF,
+            )
+        }
         ScalarValue::IntervalDayTime(Some(i)) => (
             LiteralType::IntervalDayToSecond(IntervalDayToSecond {
                 days: i.days,
@@ -401,8 +409,8 @@ mod tests {
     use datafusion::arrow::datatypes::{
         DataType, Field, IntervalDayTime, IntervalMonthDayNano,
     };
-    use datafusion::common::Result;
     use datafusion::common::scalar::ScalarStructBuilder;
+    use datafusion::common::{Result, assert_contains};
     use datafusion::prelude::SessionContext;
     use std::sync::Arc;
 
@@ -533,6 +541,41 @@ mod tests {
             57, 123456,
         ))))?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn round_trip_interval_month_day_nano_seconds_bounds() -> Result<()> {
+        let cases = [
+            (17, 25, i32::MAX as i64 * NANOSECONDS + (NANOSECONDS - 1)),
+            (-17, -25, i32::MIN as i64 * NANOSECONDS - (NANOSECONDS - 1)),
+        ];
+        for (months, days, nanoseconds) in cases {
+            round_trip_literal(ScalarValue::new_interval_mdn(months, days, nanoseconds))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interval_month_day_nano_seconds_out_of_range() -> Result<()> {
+        let cases = [
+            (i32::MAX as i64 + 1) * NANOSECONDS,
+            (i32::MIN as i64 - 1) * NANOSECONDS,
+            4_294_967_296_000_000_000,
+        ];
+        for nanoseconds in cases {
+            let state = SessionContext::default().state();
+            let mut producer = DefaultSubstraitProducer::new(&state);
+            let err = to_substrait_literal(
+                &mut producer,
+                &ScalarValue::new_interval_mdn(0, 0, nanoseconds),
+            )
+            .unwrap_err();
+            assert_contains!(
+                err.to_string(),
+                "Cannot losslessly encode IntervalMonthDayNano"
+            );
+        }
         Ok(())
     }
 
