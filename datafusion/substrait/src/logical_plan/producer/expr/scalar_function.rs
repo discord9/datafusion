@@ -3,17 +3,17 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan::producer::{
-    SubstraitProducer, to_substrait_type, to_substrait_type_from_field,
+    SubstraitProducer, to_substrait_literal_expr, to_substrait_type,
+    to_substrait_type_from_field,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::datatype::FieldExt;
 use datafusion::common::{
-    DFSchemaRef, internal_datafusion_err, not_impl_err, substrait_err,
+    DFSchemaRef, ScalarValue, internal_datafusion_err, not_impl_err, substrait_err,
 };
 use datafusion::logical_expr::{
     Between, BinaryExpr, Expr, ExprSchemable, Like, Operator, expr,
 };
-use substrait::proto::FunctionOption;
 use substrait::proto::expression::{RexType, ScalarFunction};
 use substrait::proto::function_argument::ArgType;
 use substrait::proto::{Expression, FunctionArgument, Type};
@@ -221,11 +221,6 @@ pub fn from_binary_expr(
     ))
 }
 
-/// The option `like` uses to carry case sensitivity, and the value that asks
-/// for the case insensitive form. Defined in `functions_string.yaml`.
-pub(crate) const CASE_SENSITIVITY_OPTION: &str = "case_sensitivity";
-pub(crate) const CASE_INSENSITIVE: &str = "CASE_INSENSITIVE";
-
 pub fn from_like(
     producer: &mut impl SubstraitProducer,
     like: &Like,
@@ -238,14 +233,13 @@ pub fn from_like(
         escape_char,
         case_insensitive,
     } = like;
-    // `like` takes two arguments and carries case sensitivity as an option;
-    // the extensions define no `ilike` and no escape character, so an escape
-    // has no encoding here and is rejected rather than emitted as a third
-    // argument that a consumer would bind to a parameter the function does
-    // not have.
-    if escape_char.is_some() {
-        return not_impl_err!("Substrait does not define an escape character for `like`");
-    }
+    // Greptime compatibility with pre-DF56 wire plans: consumers that predate
+    // the `case_sensitivity` option ignore it and only recognize the legacy
+    // `ilike` name, so ILIKE keeps that name. The third escape argument is
+    // likewise accepted by old and DF56 consumers, keeping ESCAPE pushdown.
+    // Options stay empty so the legacy name and option cannot duplicate or
+    // contradict each other.
+    let function_name = if *case_insensitive { "ilike" } else { "like" };
     // Substrait documents `output_type` as "Must be set to the return type of
     // the function, exactly as derived using the declaration in the extension",
     // and a consumer that reads it rejects the call when it is unset. The type
@@ -254,10 +248,10 @@ pub fn from_like(
     let (_, output_field) = Expr::Like(like.clone()).to_field(schema)?;
     let output_type = to_substrait_type_from_field(producer, &output_field)?;
 
-    let function_anchor = producer.register_function("like".to_string());
+    let function_anchor = producer.register_function(function_name.to_string());
     let substrait_expr = producer.handle_expr(expr, schema)?;
     let substrait_pattern = producer.handle_expr(pattern, schema)?;
-    let arguments = vec![
+    let mut arguments = vec![
         FunctionArgument {
             arg_type: Some(ArgType::Value(substrait_expr)),
         },
@@ -265,15 +259,15 @@ pub fn from_like(
             arg_type: Some(ArgType::Value(substrait_pattern)),
         },
     ];
-    // An unset option leaves the default, which is `CASE_SENSITIVE`.
-    let options = if *case_insensitive {
-        vec![FunctionOption {
-            name: CASE_SENSITIVITY_OPTION.to_string(),
-            preference: vec![CASE_INSENSITIVE.to_string()],
-        }]
-    } else {
-        vec![]
-    };
+    if let Some(escape_char) = escape_char {
+        let escape_expr = to_substrait_literal_expr(
+            producer,
+            &ScalarValue::Utf8(Some(escape_char.to_string())),
+        )?;
+        arguments.push(FunctionArgument {
+            arg_type: Some(ArgType::Value(escape_expr)),
+        });
+    }
 
     #[expect(deprecated)]
     let substrait_like = Expression {
@@ -282,7 +276,7 @@ pub fn from_like(
             arguments,
             output_type: Some(output_type.clone()),
             args: vec![],
-            options,
+            options: vec![],
         })),
     };
 
@@ -437,7 +431,7 @@ pub fn operator_to_name(op: Operator) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{CASE_INSENSITIVE, CASE_SENSITIVITY_OPTION};
+    use crate::logical_plan::consumer::{DefaultSubstraitConsumer, SubstraitConsumer};
     use crate::logical_plan::producer::{
         DefaultSubstraitProducer, SubstraitProducer, to_substrait_type,
     };
@@ -447,84 +441,167 @@ mod tests {
     use datafusion::logical_expr::{Expr, Like};
     use datafusion::prelude::{col, lit};
     use substrait::proto::Expression;
-    use substrait::proto::FunctionOption;
+    use substrait::proto::expression::literal::LiteralType;
     use substrait::proto::expression::{RexType, ScalarFunction};
     use substrait::proto::function_argument::ArgType;
 
-    /// `like` takes two arguments and carries case sensitivity as an option,
-    /// so `ILIKE` is that option rather than a separate function.
-    #[tokio::test]
-    async fn like_emits_case_sensitivity_option() -> datafusion::common::Result<()> {
-        let state = SessionStateBuilder::default().build();
-        let schema =
-            DFSchemaRef::new(DFSchema::try_from(Schema::new(vec![Field::new(
-                "s",
-                DataType::Utf8,
-                true,
-            )]))?);
-
-        for (case_insensitive, expected_options) in [
-            (false, vec![]),
-            (
-                true,
-                vec![FunctionOption {
-                    name: CASE_SENSITIVITY_OPTION.to_string(),
-                    preference: vec![CASE_INSENSITIVE.to_string()],
-                }],
-            ),
-        ] {
-            let mut producer = DefaultSubstraitProducer::new(&state);
-            let like = Like::new(
-                false,
-                Box::new(col("s")),
-                Box::new(lit("a%")),
-                None,
-                case_insensitive,
-            );
-            let expr = producer.handle_expr(&Expr::Like(like), &schema)?;
-
-            let Some(RexType::ScalarFunction(call)) = expr.rex_type else {
-                panic!("Substrait ScalarFunction expected")
-            };
-            assert_eq!(
-                producer
-                    .get_extensions()
-                    .functions
-                    .get(&call.function_reference),
-                Some(&"like".to_string()),
-                "case_insensitive = {case_insensitive}"
-            );
-            assert_eq!(call.arguments.len(), 2, "no escape argument is emitted");
-            assert_eq!(call.options, expected_options);
-        }
-
-        Ok(())
+    fn like_schema() -> datafusion::common::Result<DFSchemaRef> {
+        Ok(DFSchemaRef::new(DFSchema::try_from(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+        ]))?))
     }
 
-    /// The extensions define no escape character, so there is nothing to emit.
-    #[tokio::test]
-    async fn like_with_escape_is_rejected() -> datafusion::common::Result<()> {
-        let state = SessionStateBuilder::default().build();
-        let schema =
-            DFSchemaRef::new(DFSchema::try_from(Schema::new(vec![Field::new(
-                "s",
-                DataType::Utf8,
-                true,
-            )]))?);
-        let mut producer = DefaultSubstraitProducer::new(&state);
-
-        let like = Like::new(
-            false,
+    fn make_like(
+        negated: bool,
+        escape_char: Option<char>,
+        case_insensitive: bool,
+    ) -> Expr {
+        Expr::Like(Like::new(
+            negated,
             Box::new(col("s")),
             Box::new(lit("a!%")),
-            Some('!'),
-            false,
-        );
-        let err = producer
-            .handle_expr(&Expr::Like(like), &schema)
-            .expect_err("an escape character must be rejected")
-            .to_string();
-        assert!(err.contains("escape character"), "unexpected error: {err}");
+            escape_char,
+            case_insensitive,
+        ))
+    }
+
+    fn scalar_function(expr: &Expression) -> &ScalarFunction {
+        let Some(RexType::ScalarFunction(call)) = expr.rex_type.as_ref() else {
+            panic!("Substrait ScalarFunction expected")
+        };
+        call
+    }
+
+    /// Greptime fork compatibility: a plain LIKE keeps the DF56 two-argument
+    /// `like` call, ILIKE keeps the pre-DF56 `ilike` name because older
+    /// consumers ignore `case_sensitivity`, and an explicit ESCAPE keeps the
+    /// legacy third string argument. The legacy name is not paired with a
+    /// case-sensitivity option, and the DF56 consumer reads every form back
+    /// with the same case sensitivity, escape and negation.
+    #[tokio::test]
+    async fn like_wire_format_is_consumed_with_same_semantics()
+    -> datafusion::common::Result<()> {
+        let state = SessionStateBuilder::default().build();
+        let schema = like_schema()?;
+        let mut type_producer = DefaultSubstraitProducer::new(&state);
+        let expected_type =
+            to_substrait_type(&mut type_producer, &DataType::Boolean, true)?;
+
+        for case_insensitive in [false, true] {
+            for escape_char in [None, Some('!')] {
+                for negated in [false, true] {
+                    let context = format!(
+                        "case_insensitive={case_insensitive}, escape_char={escape_char:?}, negated={negated}"
+                    );
+                    let mut producer = DefaultSubstraitProducer::new(&state);
+                    let substrait_expr = producer.handle_expr(
+                        &make_like(negated, escape_char, case_insensitive),
+                        &schema,
+                    )?;
+                    let extensions = producer.get_extensions();
+
+                    let outer_call = scalar_function(&substrait_expr);
+                    let inner_call = if negated {
+                        assert_eq!(
+                            extensions.functions.get(&outer_call.function_reference),
+                            Some(&"not".to_string()),
+                            "{context}"
+                        );
+                        assert!(outer_call.options.is_empty(), "{context}");
+                        assert_eq!(
+                            outer_call.output_type,
+                            Some(expected_type.clone()),
+                            "{context}"
+                        );
+                        let Some(ArgType::Value(inner)) =
+                            outer_call.arguments[0].arg_type.as_ref()
+                        else {
+                            panic!(
+                                "Substrait value argument expected inside `not`: {context}"
+                            )
+                        };
+                        scalar_function(inner)
+                    } else {
+                        outer_call
+                    };
+
+                    let expected_name = if case_insensitive { "ilike" } else { "like" };
+                    assert_eq!(
+                        extensions.functions.get(&inner_call.function_reference),
+                        Some(&expected_name.to_string()),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        inner_call.options,
+                        vec![],
+                        "legacy name must not repeat or contradict case sensitivity: {context}"
+                    );
+                    assert_eq!(
+                        inner_call.output_type,
+                        Some(expected_type.clone()),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        inner_call.arguments.len(),
+                        if escape_char.is_some() { 3 } else { 2 },
+                        "{context}"
+                    );
+                    if let Some(escape) = escape_char {
+                        let Some(ArgType::Value(escape_expr)) =
+                            inner_call.arguments[2].arg_type.as_ref()
+                        else {
+                            panic!(
+                                "Substrait value argument expected for escape: {context}"
+                            )
+                        };
+                        let Some(RexType::Literal(literal)) =
+                            escape_expr.rex_type.as_ref()
+                        else {
+                            panic!("Substrait literal expected for escape: {context}")
+                        };
+                        assert_eq!(
+                            literal.literal_type,
+                            Some(LiteralType::String(escape.to_string())),
+                            "{context}"
+                        );
+                    }
+
+                    let consumer = DefaultSubstraitConsumer::new(&extensions, &state);
+                    let consumed = consumer
+                        .consume_expression(&substrait_expr, schema.as_ref())
+                        .await?;
+                    let (parsed_like, consumed_negated) = match consumed {
+                        Expr::Not(inner) => match *inner {
+                            Expr::Like(like) => (like, true),
+                            other => {
+                                panic!(
+                                    "Expected LIKE inside NOT, got {other:?}: {context}"
+                                )
+                            }
+                        },
+                        Expr::Like(like) => (like, false),
+                        other => panic!("Expected LIKE, got {other:?}: {context}"),
+                    };
+                    assert_eq!(consumed_negated, negated, "{context}");
+                    assert!(!parsed_like.negated, "negation uses outer `not`: {context}");
+                    assert_eq!(
+                        parsed_like.case_insensitive, case_insensitive,
+                        "{context}"
+                    );
+                    assert_eq!(parsed_like.escape_char, escape_char, "{context}");
+                    assert_eq!(
+                        parsed_like.expr.to_string(),
+                        col("s").to_string(),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        parsed_like.pattern.to_string(),
+                        lit("a!%").to_string(),
+                        "{context}"
+                    );
+                }
+            }
+        }
 
         Ok(())
     }
