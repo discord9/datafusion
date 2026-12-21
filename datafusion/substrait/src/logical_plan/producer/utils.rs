@@ -5,9 +5,40 @@
 use crate::logical_plan::producer::SubstraitProducer;
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::{DFSchemaRef, plan_err};
-use datafusion::logical_expr::SortExpr;
+use datafusion::logical_expr::{Expr, SortExpr};
 use substrait::proto::sort_field::{SortDirection, SortKind};
 use substrait::proto::{Expression, SortField};
+
+// prost's default decode recursion limit is 100 nested messages. A conjunction
+// sits two messages below Rel, each of its N - 1 AND levels adds three messages
+// (Expression -> ScalarFunction -> FunctionArgument -> Expression), and the
+// shallowest possible leaf adds one more, for at least 3 * N messages total.
+// Left-folding more than 100 / 3 conjuncts (minus any wrapper conjunctions)
+// can therefore never decode, while shorter lists keep their original shape.
+const MAX_LEFT_FOLD_CONJUNCTS: usize = 100 / 3;
+
+pub(crate) fn balanced_conjunction(
+    expressions: impl IntoIterator<Item = Expr, IntoIter: ExactSizeIterator>,
+    has_outer_conjunct: bool,
+) -> Option<Expr> {
+    let mut expressions = expressions.into_iter();
+    let len = expressions.len();
+    if len + usize::from(has_outer_conjunct) <= MAX_LEFT_FOLD_CONJUNCTS {
+        expressions.reduce(Expr::and)
+    } else {
+        Some(build_balanced_and(&mut expressions, len))
+    }
+}
+
+fn build_balanced_and(expressions: &mut impl Iterator<Item = Expr>, len: usize) -> Expr {
+    if len == 1 {
+        return expressions.next().expect("iterator length matches len");
+    }
+    let left_len = len / 2;
+    let left = build_balanced_and(expressions, left_len);
+    let right = build_balanced_and(expressions, len - left_len);
+    left.and(right)
+}
 
 // Substrait wants a list of all field names, including nested fields from structs,
 // also from within e.g. lists and maps. However, it does not want the list and map field names
@@ -95,5 +126,36 @@ pub(crate) fn negate(
                 options: vec![],
             },
         )),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use substrait::proto::Expression;
+    use substrait::proto::expression::{RexType, ScalarFunction};
+    use substrait::proto::function_argument::ArgType;
+
+    pub(crate) fn value_arg(function: &ScalarFunction, index: usize) -> &Expression {
+        match function.arguments[index].arg_type.as_ref() {
+            Some(ArgType::Value(expr)) => expr,
+            other => panic!("expected value argument, got {other:?}"),
+        }
+    }
+
+    pub(crate) fn collect_conjuncts<'a>(
+        expr: &'a Expression,
+        and_anchor: u32,
+        leaves: &mut Vec<&'a ScalarFunction>,
+    ) {
+        let Some(RexType::ScalarFunction(function)) = &expr.rex_type else {
+            panic!("expected scalar function, got {expr:?}");
+        };
+        if function.function_reference != and_anchor {
+            leaves.push(function);
+            return;
+        }
+        for index in 0..function.arguments.len() {
+            collect_conjuncts(value_arg(function, index), and_anchor, leaves);
+        }
     }
 }

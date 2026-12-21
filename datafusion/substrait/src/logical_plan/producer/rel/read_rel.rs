@@ -2,11 +2,12 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::logical_plan::producer::{SubstraitProducer, to_substrait_named_struct};
+use crate::logical_plan::producer::{
+    SubstraitProducer, balanced_conjunction, to_substrait_named_struct,
+};
 use datafusion::common::{
     DFSchema, ToDFSchema, not_impl_datafusion_err, substrait_datafusion_err,
 };
-use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{EmptyRelation, Expr, TableScan, Values, lit};
 use datafusion::scalar::ScalarValue;
 use std::sync::Arc;
@@ -84,7 +85,8 @@ pub fn from_table_scan(
             .unwrap(),
         );
 
-        let combined_expr = conjunction(scan.filters.clone()).unwrap();
+        let combined_expr =
+            balanced_conjunction(scan.filters.iter().cloned(), false).unwrap();
         let filter_expr =
             producer.handle_expr(&combined_expr, &table_schema_qualified)?;
         Some(Box::new(filter_expr))
@@ -203,4 +205,134 @@ pub fn from_values(
             })),
         }))),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::logical_plan::producer::utils::test_util::{collect_conjuncts, value_arg};
+    use crate::logical_plan::producer::{DefaultSubstraitProducer, SubstraitProducer};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::logical_expr::{Expr, LogicalPlan, col, lit, table_scan};
+    use prost::Message;
+    use substrait::proto::expression::RexType;
+    use substrait::proto::expression::literal::LiteralType;
+    use substrait::proto::rel::RelType;
+    use substrait::proto::{Expression, Rel};
+
+    fn scan_filters_fit_one_mib_stack_and_roundtrip(
+        filter_count: usize,
+    ) -> datafusion::common::Result<()> {
+        let state = SessionStateBuilder::default().build();
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let plan = table_scan(Some("t"), &schema, None)?.build()?;
+        let LogicalPlan::TableScan(mut scan) = plan else {
+            panic!("expected TableScan");
+        };
+        scan.filters = (0..filter_count)
+            .map(|i| col("t.a").eq(lit(i as i32)))
+            .collect();
+
+        let rel = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("one-mib-stack".into())
+                .stack_size(1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let mut producer = DefaultSubstraitProducer::new(&state);
+                    producer.handle_table_scan(&scan)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })?;
+
+        let decoded = Rel::decode(rel.encode_to_vec().as_slice())
+            .expect("prost decode table scan rel");
+        let Some(RelType::Read(read_rel)) = decoded.rel_type else {
+            panic!("expected ReadRel");
+        };
+        let expression = read_rel.filter.expect("table scan filter");
+        let Some(RexType::ScalarFunction(root)) = &expression.rex_type else {
+            panic!("expected scalar function filter");
+        };
+        let and_anchor = root.function_reference;
+        let mut leaves = Vec::new();
+        collect_conjuncts(&expression, and_anchor, &mut leaves);
+        assert_eq!(leaves.len(), filter_count);
+        for (i, leaf) in leaves.iter().enumerate() {
+            let value = value_arg(leaf, 1);
+            let Some(RexType::Literal(literal)) = &value.rex_type else {
+                panic!("expected literal filter value, got {value:?}");
+            };
+            let Some(LiteralType::I32(value)) = literal.literal_type.as_ref() else {
+                panic!("expected i32 literal, got {literal:?}");
+            };
+            assert_eq!(*value, i as i32);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filter_chains_fit_one_mib_stack_and_roundtrip_order()
+    -> datafusion::common::Result<()> {
+        for filter_count in [34, 2000] {
+            scan_filters_fit_one_mib_stack_and_roundtrip(filter_count)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_filter_list_keeps_left_fold_and_decodes_deep_not()
+    -> datafusion::common::Result<()> {
+        const BOOLEAN_COLUMNS: usize = 15;
+        const NOT_DEPTH: usize = 29;
+        let state = SessionStateBuilder::default().build();
+        let fields: Vec<_> = (0..=BOOLEAN_COLUMNS)
+            .map(|i| Field::new(format!("b{i}"), DataType::Boolean, true))
+            .collect();
+        let schema = Schema::new(fields);
+        let plan = table_scan(Some("t"), &schema, None)?.build()?;
+        let LogicalPlan::TableScan(mut scan) = plan else {
+            panic!("expected TableScan");
+        };
+        let deep_not = (0..NOT_DEPTH)
+            .fold(col(format!("t.b{BOOLEAN_COLUMNS}")), |expr, _| {
+                Expr::Not(Box::new(expr))
+            });
+        scan.filters = (0..BOOLEAN_COLUMNS)
+            .map(|i| col(format!("t.b{i}")))
+            .chain(std::iter::once(deep_not))
+            .collect();
+
+        let mut producer = DefaultSubstraitProducer::new(&state);
+        let rel = producer.handle_table_scan(&scan)?;
+        let decoded = Rel::decode(rel.encode_to_vec().as_slice())
+            .expect("prost decode table scan rel");
+        let Some(RelType::Read(read_rel)) = decoded.rel_type else {
+            panic!("expected ReadRel");
+        };
+        let expression = read_rel.filter.expect("table scan filter");
+        let Some(RexType::ScalarFunction(root)) = &expression.rex_type else {
+            panic!("expected scalar function filter");
+        };
+        let and_anchor = root.function_reference;
+        let mut left_spine = 0;
+        let mut current: &Expression = &expression;
+        while let Some(RexType::ScalarFunction(function)) = &current.rex_type {
+            if function.function_reference != and_anchor {
+                break;
+            }
+            left_spine += 1;
+            current = value_arg(function, 0);
+        }
+        assert_eq!(left_spine, BOOLEAN_COLUMNS);
+
+        let right = value_arg(root, 1);
+        let Some(RexType::ScalarFunction(right_function)) = &right.rex_type else {
+            panic!("expected the deep not filter at the right edge");
+        };
+        assert_ne!(right_function.function_reference, and_anchor);
+        assert_eq!(right_function.arguments.len(), 1);
+        Ok(())
+    }
 }

@@ -2,9 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::logical_plan::producer::SubstraitProducer;
+use crate::logical_plan::producer::{SubstraitProducer, balanced_conjunction};
 use datafusion::common::{JoinConstraint, JoinType, NullEquality, not_impl_err};
-use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{Expr, Join, Operator, lit};
 use datafusion::prelude::binary_expr;
 use std::sync::Arc;
@@ -72,11 +71,17 @@ fn to_substrait_join_expr(
         NullEquality::NullEqualsNothing => Operator::Eq,
         NullEquality::NullEqualsNull => Operator::IsNotDistinctFrom,
     };
-    let all_conditions = join_on
+    let keys = join_on
         .into_iter()
-        .map(|(left, right)| binary_expr(left, eq_op, right))
-        .chain(join_filter);
-    conjunction(all_conditions)
+        .map(|(left, right)| binary_expr(left, eq_op, right));
+    match (
+        balanced_conjunction(keys, join_filter.is_some()),
+        join_filter,
+    ) {
+        (Some(keys), Some(filter)) => Some(keys.and(filter)),
+        (Some(keys), None) => Some(keys),
+        (None, filter) => filter,
+    }
 }
 
 fn to_substrait_jointype(join_type: JoinType) -> join_rel::JoinType {
@@ -96,6 +101,7 @@ fn to_substrait_jointype(join_type: JoinType) -> join_rel::JoinType {
 
 #[cfg(test)]
 mod tests {
+    use crate::logical_plan::producer::utils::test_util::{collect_conjuncts, value_arg};
     use crate::logical_plan::producer::{
         DefaultSubstraitProducer, SubstraitProducer, to_substrait_type,
     };
@@ -104,11 +110,29 @@ mod tests {
     use datafusion::execution::SessionStateBuilder;
     use datafusion::logical_expr::utils::conjunction;
     use datafusion::logical_expr::{Join, col, table_scan};
+    use prost::Message;
     use std::sync::Arc;
+    use substrait::proto::expression::field_reference::ReferenceType as FieldReferenceType;
     use substrait::proto::expression::literal::LiteralType;
+    use substrait::proto::expression::reference_segment::ReferenceType as SegmentReferenceType;
     use substrait::proto::expression::{Literal, RexType, ScalarFunction};
     use substrait::proto::rel::RelType;
     use substrait::proto::{CrossRel, Expression, JoinRel, Rel, join_rel};
+
+    fn field_index(expr: &Expression) -> i32 {
+        let Some(RexType::Selection(field_ref)) = &expr.rex_type else {
+            panic!("expected field reference, got {expr:?}");
+        };
+        let Some(FieldReferenceType::DirectReference(direct)) = &field_ref.reference_type
+        else {
+            panic!("expected direct reference, got {field_ref:?}");
+        };
+        let Some(SegmentReferenceType::StructField(field)) = &direct.reference_type
+        else {
+            panic!("expected struct field, got {direct:?}");
+        };
+        field.field
+    }
 
     #[test]
     fn test_from_join() -> datafusion::common::Result<()> {
@@ -173,6 +197,78 @@ mod tests {
             panic!("Substrait ScalarFunction expected")
         }
 
+        Ok(())
+    }
+
+    fn join_keys_fit_one_mib_stack_and_roundtrip_order(
+        key_count: usize,
+        with_filter: bool,
+    ) -> datafusion::common::Result<()> {
+        let state = SessionStateBuilder::default().build();
+        let fields: Vec<Field> = (0..key_count)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int32, false))
+            .collect();
+        let schema = Schema::new(fields);
+        let left_scan = Arc::new(table_scan(Some("t1"), &schema, None)?.build()?);
+        let right_scan = Arc::new(table_scan(Some("t2"), &schema, None)?.build()?);
+        let keys = (0..key_count)
+            .map(|i| (col(format!("t1.c{i}")), col(format!("t2.c{i}"))))
+            .collect();
+        let join_filter = with_filter.then(|| col("t1.c0").gt(col("t2.c1")));
+        let join = Join::try_new(
+            Arc::clone(&left_scan),
+            Arc::clone(&right_scan),
+            keys,
+            join_filter,
+            JoinType::Inner,
+            JoinConstraint::On,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+
+        let rel = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("one-mib-stack".into())
+                .stack_size(1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let mut producer = DefaultSubstraitProducer::new(&state);
+                    producer.handle_join(&join)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })?;
+
+        let decoded =
+            Rel::decode(rel.encode_to_vec().as_slice()).expect("prost decode join rel");
+        let Some(RelType::Join(join_rel)) = decoded.rel_type else {
+            panic!("expected JoinRel");
+        };
+        let expression = join_rel.expression.expect("join expression");
+        let Some(RexType::ScalarFunction(root)) = &expression.rex_type else {
+            panic!("expected scalar function join expression");
+        };
+        let and_anchor = root.function_reference;
+        let mut leaves = Vec::new();
+        collect_conjuncts(&expression, and_anchor, &mut leaves);
+        assert_eq!(leaves.len(), key_count + usize::from(with_filter));
+        for (i, leaf) in leaves.iter().take(key_count).enumerate() {
+            assert_eq!(field_index(value_arg(leaf, 0)), i as i32);
+            assert_eq!(field_index(value_arg(leaf, 1)), key_count as i32 + i as i32);
+        }
+        if with_filter {
+            let filter = leaves[key_count];
+            assert_eq!(field_index(value_arg(filter, 0)), 0);
+            assert_eq!(field_index(value_arg(filter, 1)), key_count as i32 + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn many_join_keys_fit_one_mib_stack_and_roundtrip_order()
+    -> datafusion::common::Result<()> {
+        join_keys_fit_one_mib_stack_and_roundtrip_order(2000, false)?;
+        join_keys_fit_one_mib_stack_and_roundtrip_order(33, true)?;
         Ok(())
     }
 
