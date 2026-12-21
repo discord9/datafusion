@@ -12,7 +12,7 @@ pub use exec::{HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild};
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
 pub use partitioned_hash_eval::HashTableLookupExpr;
-pub use partitioned_hash_eval::{HashExpr, SeededRandomState};
+pub use partitioned_hash_eval::{HashExpr, LookupBuildKey, SeededRandomState};
 
 mod exec;
 mod inlist_builder;

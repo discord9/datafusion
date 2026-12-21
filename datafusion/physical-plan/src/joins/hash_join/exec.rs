@@ -190,7 +190,7 @@ fn array_map_key_range(
 }
 
 /// Immutable build buffers and their durable reservation.
-struct JoinBuildData {
+pub(super) struct JoinBuildData {
     /// Hash table with row indices into `batch`, also shared with dynamic filters.
     map: Arc<Map>,
     /// The input rows for the build side.
@@ -200,13 +200,51 @@ struct JoinBuildData {
     /// build side again. The dynamic filters (`bounds`, `membership`) and
     /// the `NOT IN` NULL masks were computed from the original keys in
     /// `collect_left_input`.
-    values: Vec<ArrayRef>,
+    pub(super) values: Vec<ArrayRef>,
     /// Bounds computed from the build side; absent for an empty partition.
     bounds: Option<PartitionBounds>,
-    /// IN-list values or a hash-table reference used for filter pushdown.
-    membership: PushdownStrategy,
     // Keep the reservation after the allocations it accounts for.
     reservation: MemoryReservation,
+}
+
+#[cfg(test)]
+pub(super) fn test_build_lease(
+    pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
+    values: Vec<ArrayRef>,
+    columns: Vec<ArrayRef>,
+    reserved: usize,
+) -> (Arc<JoinBuildData>, Arc<Map>) {
+    let reservation = MemoryConsumer::new("test build lease").register(pool);
+    if reserved > 0 {
+        reservation.try_grow(reserved).unwrap();
+    }
+    let schema = Arc::new(Schema::new(
+        columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                arrow::datatypes::Field::new(
+                    format!("k{index}"),
+                    column.data_type().clone(),
+                    true,
+                )
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let batch = RecordBatch::try_new(schema, columns).unwrap();
+    let map = Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(
+        values.first().map_or(0, |values| values.len()),
+    ))));
+    (
+        Arc::new(JoinBuildData {
+            map: Arc::clone(&map),
+            batch,
+            values,
+            bounds: None,
+            reservation,
+        }),
+        map,
+    )
 }
 
 /// A build lease and mutable bookkeeping for one join execution.
@@ -218,6 +256,10 @@ pub(super) struct JoinLeftData {
     /// Tracks the final probe partition and what every partition observed.
     /// See [`ProbeCompletion`] for the completion invariant.
     probe_completion: ProbeCompletion,
+    /// IN-list values or a hash-table reference used for filter pushdown.
+    membership: PushdownStrategy,
+    /// The mutable visited bitmap belongs to this execution, not the build owner.
+    _visited_reservation: MemoryReservation,
     // Drop the reservation after the mutable state it also accounts for.
     build: Arc<JoinBuildData>,
 }
@@ -269,7 +311,11 @@ impl JoinLeftData {
 
     /// returns a reference to the InList values for filter pushdown
     pub(super) fn membership(&self) -> &PushdownStrategy {
-        &self.build.membership
+        &self.membership
+    }
+
+    pub(super) fn build_lease(&self) -> Arc<JoinBuildData> {
+        Arc::clone(&self.build)
     }
 
     /// Borrow bounds without sharing a consuming join's dynamic-filter state.
@@ -3296,21 +3342,23 @@ fn build_in_memory(
     reservation.try_grow(keys_size)?;
     metrics.build_mem_used.add(keys_size);
 
-    let allocate_bitmap = || -> Result<BooleanBufferBuilder> {
+    let allocate_bitmap = || -> Result<(BooleanBufferBuilder, MemoryReservation)> {
         let bitmap_size = bit_util::ceil(batch.num_rows(), 8);
         reservation.try_grow(bitmap_size)?;
         metrics.build_mem_used.add(bitmap_size);
+        let visited_reservation = reservation.split(bitmap_size);
 
         let mut bitmap = BooleanBufferBuilder::new(batch.num_rows());
         bitmap.append_n(num_rows, false);
-        Ok(bitmap)
+        Ok((bitmap, visited_reservation))
     };
 
     // Reserve additional memory for visited indices bitmap and create shared builder
-    let visited_indices_bitmap = if with_visited_indices_bitmap {
+    let (visited_indices_bitmap, mut visited_reservation) = if with_visited_indices_bitmap
+    {
         allocate_bitmap()?
     } else {
-        BooleanBufferBuilder::new(0)
+        (BooleanBufferBuilder::new(0), reservation.new_empty())
     };
 
     let not_in = not_in
@@ -3322,7 +3370,7 @@ fn build_in_memory(
                 &left_values,
                 &normalized_values,
                 random_state,
-                &mut reservation,
+                &mut visited_reservation,
                 metrics,
             )
         })
@@ -3359,9 +3407,8 @@ fn build_in_memory(
         } else {
             // Past the InList threshold use a bucket bitmap for container pruning.
             let pruning_bitmap = match (left_values.as_slice(), bounds.as_ref()) {
-                ([keys], Some(bounds)) if !keys.is_empty() => bounds
-                    .get_column_bounds(0)
-                    .and_then(|b| {
+                ([keys], Some(bounds)) if !keys.is_empty() => {
+                    bounds.get_column_bounds(0).and_then(|b| {
                         KeyRangeBitmap::try_new(
                             keys,
                             &b.min,
@@ -3369,17 +3416,19 @@ fn build_in_memory(
                             map.num_of_distinct_key(),
                         )
                     })
-                    .map(Arc::new),
+                }
                 _ => None,
             };
-            // Held for the join's lifetime, so charge it like the maps; it is
-            // optional, so skip it rather than fail when the pool is full.
-            let pruning_bitmap = pruning_bitmap.filter(|bitmap| {
-                let ok = reservation.try_grow(bitmap.size()).is_ok();
-                if ok {
-                    metrics.build_mem_used.add(bitmap.size());
+            // A derived pruning expression may outlive the build. Transfer the
+            // accepted charge to the bitmap; admission failure remains optional.
+            let pruning_bitmap = pruning_bitmap.and_then(|bitmap| {
+                let bytes = bitmap.size();
+                if reservation.try_grow(bytes).is_ok() {
+                    metrics.build_mem_used.add(bytes);
+                    Some(Arc::new(bitmap.with_reservation(reservation.split(bytes))))
+                } else {
+                    None
                 }
-                ok
             });
             PushdownStrategy::Map(Arc::clone(&map), pruning_bitmap)
         }
@@ -3408,12 +3457,13 @@ fn build_in_memory(
             batch,
             values: normalized_values,
             bounds,
-            membership,
             reservation,
         }),
         not_in,
         visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
         probe_completion: ProbeCompletion::new(probe_threads_count),
+        membership,
+        _visited_reservation: visited_reservation,
     };
 
     Ok(data)
@@ -3617,6 +3667,276 @@ mod tests {
         assert!(build_mem_used(1_000_000, false).await? < 100_000);
         assert!(build_mem_used(1_000_000, true).await? > 100_000);
         build_mem_used(100_000, true).await?;
+        Ok(())
+    }
+
+    /// Published membership expressions must keep the build's reservation alive
+    /// after the originating stream and plan are gone, including remapped copies.
+    #[tokio::test]
+    async fn dynamic_membership_retains_build_reservation() -> Result<()> {
+        use crate::joins::hash_join::partitioned_hash_eval::HashTableLookupExpr;
+        use arrow::array::BooleanArray;
+        use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion_physical_expr::expressions::InListExpr;
+
+        for mode in [PartitionMode::CollectLeft, PartitionMode::Partitioned] {
+            for (in_list, key_count) in [(false, 1), (true, 1), (true, 2)] {
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("k", DataType::Int64, false),
+                    Field::new("v", DataType::Int64, false),
+                ]));
+                let batch = |keys: Vec<i64>, values: Vec<i64>| -> Result<RecordBatch> {
+                    Ok(RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![
+                            Arc::new(Int64Array::from(keys)),
+                            Arc::new(Int64Array::from(values)),
+                        ],
+                    )?)
+                };
+                let build = batch(vec![0, 1_000_000], vec![10, 20])?;
+                let original_buffers = build
+                    .columns()
+                    .iter()
+                    .map(|column| column.to_data().buffers()[0].as_ptr() as usize)
+                    .collect::<Vec<_>>();
+                let probe = batch(vec![0, 1_000_000, 99], vec![10, 20, 10])?;
+                let left = TestMemoryExec::try_new_exec(
+                    &[vec![build]],
+                    Arc::clone(&schema),
+                    None,
+                )?;
+                let right = TestMemoryExec::try_new_exec(
+                    &[vec![probe.clone()]],
+                    Arc::clone(&schema),
+                    None,
+                )?;
+                let on = (0..key_count)
+                    .map(|index| {
+                        let key: PhysicalExprRef =
+                            Arc::new(Column::new(schema.field(index).name(), index));
+                        (Arc::clone(&key), key)
+                    })
+                    .collect();
+                let (join, dynamic) = hash_join_with_dynamic_filter_and_mode(
+                    left,
+                    right,
+                    on,
+                    JoinType::Inner,
+                    mode,
+                )?;
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+                let runtime = RuntimeEnvBuilder::new()
+                    .with_memory_pool(Arc::clone(&pool))
+                    .build_arc()?;
+                let mut config = SessionConfig::new();
+                if !in_list {
+                    config
+                        .options_mut()
+                        .optimizer
+                        .hash_join_inlist_pushdown_max_size = 0;
+                }
+                let task = Arc::new(
+                    TaskContext::default()
+                        .with_runtime(runtime)
+                        .with_session_config(config),
+                );
+                let stream = join.execute(0, task)?;
+                let batches = common::collect(stream).await?;
+                assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+                let expression = dynamic.current()?;
+                let mut membership = None;
+                expression.apply(|node| {
+                    if node.downcast_ref::<InListExpr>().is_some()
+                        || node.downcast_ref::<HashTableLookupExpr>().is_some()
+                    {
+                        membership = Some(Arc::clone(node));
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+                let membership = membership.expect("dynamic membership expression");
+                assert_eq!(membership.downcast_ref::<InListExpr>().is_some(), in_list);
+                let bitmap = membership
+                    .downcast_ref::<HashTableLookupExpr>()
+                    .and_then(|lookup| lookup.pruning_bitmap().cloned());
+                if !in_list {
+                    assert!(bitmap.is_some(), "sparse keys should produce a bitmap");
+                }
+                if in_list && key_count == 2 {
+                    let list = membership.downcast_ref::<InListExpr>().unwrap();
+                    let literal = list.list()[0].downcast_ref::<Literal>().unwrap();
+                    let ScalarValue::Struct(value) = literal.value() else {
+                        panic!("struct-key IN-list must retain real Struct literals");
+                    };
+                    let buffers = value
+                        .columns()
+                        .iter()
+                        .map(|column| column.to_data().buffers()[0].as_ptr() as usize)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        buffers, original_buffers,
+                        "literals share producer buffers"
+                    );
+                }
+                let children = membership.children().into_iter().cloned().collect();
+                let remapped = Arc::clone(&membership).with_new_children(children)?;
+                assert!(pool.reserved() > 0);
+                drop(batches);
+                drop(expression);
+                drop(dynamic);
+                drop(join);
+                let retained = pool.reserved();
+                assert!(
+                    retained > 0,
+                    "{mode:?} in_list={in_list} keys={key_count}: detached expression lost producer charge"
+                );
+                let result = remapped.evaluate(&probe)?.into_array(probe.num_rows())?;
+                assert_eq!(
+                    result.as_any().downcast_ref::<BooleanArray>().unwrap(),
+                    &BooleanArray::from(vec![true, true, false])
+                );
+                drop(membership);
+                assert_eq!(
+                    pool.reserved(),
+                    retained,
+                    "remap shares producer charge once"
+                );
+                drop(remapped);
+                if let Some(bitmap) = bitmap {
+                    assert_eq!(
+                        pool.reserved(),
+                        bitmap.size(),
+                        "bitmap alone retains only its own charge"
+                    );
+                    assert_eq!(bitmap.reserved_bytes(), bitmap.size());
+                    assert!(bitmap.may_contain_range(0, 0));
+                    drop(bitmap);
+                }
+                assert_eq!(pool.reserved(), 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn visited_and_pruning_bitmap_reservations_are_execution_local() -> Result<()> {
+        use crate::memory::MemoryStream;
+
+        let keys: Vec<i64> = (0..200).map(|i| i * 10_000).collect();
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(keys)) as ArrayRef],
+        )?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let mut config = ConfigOptions::default();
+        config.optimizer.hash_join_inlist_pushdown_max_size = 0;
+        let data = collect_left_input(
+            HASH_JOIN_SEED.random_state().clone(),
+            Box::pin(MemoryStream::try_new(vec![batch], schema, None)?),
+            vec![Arc::new(Column::new("k", 0))],
+            BuildProbeJoinMetrics::new(0, &metrics_set),
+            MemoryConsumer::new("visited lease").register(&pool),
+            true,
+            1,
+            true,
+            Arc::new(config),
+            NullEquality::NullEqualsNothing,
+            None,
+            Count::new(),
+            BuildMode::Ordinary,
+        )
+        .await?;
+        let producer_bytes = data.build.reservation.size();
+        #[expect(clippy::used_underscore_binding)]
+        let visited_bytes = data._visited_reservation.size();
+        let bitmap_bytes = data.membership.bitmap_reserved_bytes();
+        assert_eq!(visited_bytes, 200usize.div_ceil(8));
+        assert!(bitmap_bytes > 0, "sparse keys should produce a bitmap");
+        assert_eq!(
+            pool.reserved(),
+            producer_bytes + visited_bytes + bitmap_bytes
+        );
+        let producer = Arc::clone(&data.build);
+        drop(data);
+        assert_eq!(
+            pool.reserved(),
+            producer_bytes,
+            "visited and unshared pruning bitmap must release with execution"
+        );
+        drop(producer);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn correlated_not_in_reservations_are_execution_local() -> Result<()> {
+        use crate::memory::MemoryStream;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value_key", DataType::Int32, true),
+            Field::new("scope_key", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(2), None, Some(3)]))
+                    as ArrayRef,
+                Arc::new(Int32Array::from(vec![
+                    Some(10),
+                    Some(20),
+                    Some(30),
+                    Some(10),
+                ])) as ArrayRef,
+            ],
+        )?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let data = collect_left_input(
+            HASH_JOIN_SEED.random_state().clone(),
+            Box::pin(MemoryStream::try_new(
+                vec![batch],
+                Arc::clone(&schema),
+                None,
+            )?),
+            vec![
+                Arc::new(Column::new("value_key", 0)),
+                Arc::new(Column::new("scope_key", 1)),
+            ],
+            BuildProbeJoinMetrics::new(0, &metrics_set),
+            MemoryConsumer::new("not-in lease").register(&pool),
+            false,
+            1,
+            false,
+            Arc::new(ConfigOptions::default()),
+            NullEquality::NullEqualsNothing,
+            Some(NotIn::BuildRows {
+                scope: NotInScope::Correlated { value_keys: 1 },
+                output: NotInOutput::Rows,
+            }),
+            Count::new(),
+            BuildMode::Ordinary,
+        )
+        .await?;
+        let producer_bytes = data.build.reservation.size();
+        #[expect(clippy::used_underscore_binding)]
+        let execution_bytes = data._visited_reservation.size();
+        assert!(
+            execution_bytes > 0,
+            "correlated NOT IN state must have a non-zero reservation"
+        );
+        assert_eq!(pool.reserved(), producer_bytes + execution_bytes);
+        let producer = data.build_lease();
+        drop(data);
+        assert_eq!(
+            pool.reserved(),
+            producer_bytes,
+            "NOT IN UNKNOWN bitmap and scope map must release with the execution"
+        );
+        drop(producer);
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 

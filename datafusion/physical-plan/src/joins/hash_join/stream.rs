@@ -642,11 +642,13 @@ impl HashJoinStream {
             PartitionMode::Partitioned => PartitionBuildData::Partitioned {
                 partition_id: self.partition,
                 pushdown,
+                build_lease: Some(left_data.build_lease()),
                 bounds,
                 keys_have_null,
             },
             PartitionMode::CollectLeft => PartitionBuildData::CollectLeft {
                 pushdown,
+                build_lease: Some(left_data.build_lease()),
                 bounds,
                 keys_have_null,
             },
@@ -1236,6 +1238,7 @@ mod tests {
         PartitionBuildData::Partitioned {
             partition_id,
             pushdown: PushdownStrategy::Empty,
+            build_lease: None,
             bounds: PartitionBounds::new(vec![]),
             keys_have_null: false,
         }

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray};
+use arrow::array::{Array, ArrayRef, BooleanArray};
 use datafusion_common::Result;
 
 pub(super) type StaticFilterRef = Arc<dyn StaticFilter>;
@@ -22,4 +22,10 @@ pub(super) trait StaticFilter: Send + Sync {
 
     /// Checks if non-dictionary needles are contained in this filter's haystack.
     fn contains(&self, needles: &dyn Array, negated: bool) -> Result<BooleanArray>;
+
+    /// Haystack array the filter keeps alive, if it stores one instead of
+    /// copying the values it needs.
+    fn retained_array(&self) -> Option<&ArrayRef> {
+        None
+    }
 }

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use arrow::array::{Array, AsArray, BooleanArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::compute::take;
 use datafusion_common::Result;
 
@@ -23,6 +23,10 @@ impl DictionaryFilter {
 impl StaticFilter for DictionaryFilter {
     fn null_count(&self) -> usize {
         self.inner.null_count()
+    }
+
+    fn retained_array(&self) -> Option<&ArrayRef> {
+        self.inner.retained_array()
     }
 
     fn contains(&self, needles: &dyn Array, negated: bool) -> Result<BooleanArray> {

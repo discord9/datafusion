@@ -5,6 +5,7 @@
 //! Utilities for shared build-side information. Used in dynamic filter pushdown in Hash Joins.
 // TODO: include the link to the Dynamic Filter blog post.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use crate::ExecutionPlanProperties;
 use crate::Partitioning;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
-use crate::joins::hash_join::exec::HASH_JOIN_SEED;
+use crate::joins::hash_join::exec::{HASH_JOIN_SEED, JoinBuildData};
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::not_in::NotIn;
 use crate::joins::hash_join::partitioned_hash_eval::{
@@ -22,7 +23,8 @@ use crate::joins::hash_join::partitioned_hash_eval::{
 use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
 use crate::joins::key_range_bitmap::{KeyRangeBitmap, KeyRangePart};
 use crate::repartition::RangeExpr;
-use arrow::array::{ArrayRef, AsArray};
+use arrow::array::{Array, ArrayData, ArrayRef, AsArray};
+use arrow::buffer::Buffer;
 use arrow::compute::concat;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::config::{ConfigOptions, OptimizerOptions};
@@ -109,6 +111,110 @@ impl PartitionBounds {
     }
 }
 
+/// Builds the `IN` list expression over `in_list_array`, retaining
+/// `producer_lease` while the expression can reference its buffers.
+fn create_in_list_predicate(
+    on_right: &[PhysicalExprRef],
+    in_list_array: ArrayRef,
+    producer_lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    schema: &Schema,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    let mut in_list = create_in_list_expr(on_right, in_list_array, schema)?;
+    if let Some(producer_lease) = producer_lease {
+        in_list = in_list.with_producer_lease(producer_lease);
+    }
+    Ok(Arc::new(in_list))
+}
+
+/// Builds the `IN` list expression over `in_list_array`.
+fn create_in_list_expr(
+    on_right: &[PhysicalExprRef],
+    in_list_array: ArrayRef,
+    schema: &Schema,
+) -> Result<InListExpr> {
+    // Build the expression to compare against
+    let expr = if on_right.len() == 1 {
+        // Single column: col IN (val1, val2, ...)
+        Arc::clone(&on_right[0])
+    } else {
+        let fields = build_struct_fields(
+            on_right
+                .iter()
+                .map(|r| r.data_type(schema))
+                .collect::<Result<Vec<_>>>()?
+                .as_ref(),
+        )?;
+
+        // The return field name and the function field name don't really matter here.
+        let return_field = Arc::new(Field::new("struct", DataType::Struct(fields), true));
+
+        Arc::new(ScalarFunctionExpr::new(
+            "struct",
+            struct_func(),
+            on_right.to_vec(),
+            return_field,
+            Arc::new(ConfigOptions::default()),
+        )) as Arc<dyn PhysicalExpr>
+    };
+
+    // Use InListExpr::try_new_from_array() to build an InList with static_filter optimization (hash-based lookup)
+    InListExpr::try_new_from_array(expr, in_list_array, false, schema)
+}
+
+fn allocated_buffer_address(buffer: &Buffer) -> Option<usize> {
+    if buffer.capacity() > 0 {
+        Some(buffer.data_ptr().as_ptr() as usize)
+    } else {
+        None
+    }
+}
+
+fn buffer_address_is_shared(buffer: &Buffer, addresses: &HashSet<usize>) -> bool {
+    allocated_buffer_address(buffer).is_some_and(|address| addresses.contains(&address))
+}
+
+/// Start addresses of the allocated buffers held by `array` and its children,
+/// including validity bitmaps.
+fn array_buffer_addresses(array: &dyn Array) -> HashSet<usize> {
+    fn collect(data: &ArrayData, addresses: &mut HashSet<usize>) {
+        for buffer in data.buffers() {
+            if let Some(address) = allocated_buffer_address(buffer) {
+                addresses.insert(address);
+            }
+        }
+        if let Some(nulls) = data.nulls()
+            && let Some(address) = allocated_buffer_address(nulls.buffer())
+        {
+            addresses.insert(address);
+        }
+        for child in data.child_data() {
+            collect(child, addresses);
+        }
+    }
+
+    let mut addresses = HashSet::new();
+    collect(&array.to_data(), &mut addresses);
+    addresses
+}
+
+/// Whether `array` or a child holds a buffer starting at one of `addresses`.
+fn array_shares_buffer(array: &dyn Array, addresses: &HashSet<usize>) -> bool {
+    fn shares(data: &ArrayData, addresses: &HashSet<usize>) -> bool {
+        data.buffers()
+            .iter()
+            .any(|buffer| buffer_address_is_shared(buffer, addresses))
+            || data
+                .nulls()
+                .is_some_and(|nulls| buffer_address_is_shared(nulls.buffer(), addresses))
+            || data
+                .child_data()
+                .iter()
+                .any(|child| shares(child, addresses))
+    }
+
+    shares(&array.to_data(), addresses)
+}
+
 /// Creates a membership predicate for filter pushdown.
 ///
 /// If `inlist_values` is provided (for small build sides), creates an InList expression.
@@ -118,57 +224,31 @@ impl PartitionBounds {
 fn create_membership_predicate(
     on_right: &[PhysicalExprRef],
     pushdown: PushdownStrategy,
+    build_lease: Option<Arc<JoinBuildData>>,
     random_state: &SeededRandomState,
     schema: &Schema,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
     match pushdown {
         // Use InList expression for small build sides
-        PushdownStrategy::InList(in_list_array) => {
-            // Build the expression to compare against
-            let expr = if on_right.len() == 1 {
-                // Single column: col IN (val1, val2, ...)
-                Arc::clone(&on_right[0])
-            } else {
-                let fields = build_struct_fields(
-                    on_right
-                        .iter()
-                        .map(|r| r.data_type(schema))
-                        .collect::<Result<Vec<_>>>()?
-                        .as_ref(),
-                )?;
-
-                // The return field name and the function field name don't really matter here.
-                let return_field =
-                    Arc::new(Field::new("struct", DataType::Struct(fields), true));
-
-                Arc::new(ScalarFunctionExpr::new(
-                    "struct",
-                    struct_func(),
-                    on_right.to_vec(),
-                    return_field,
-                    Arc::new(ConfigOptions::default()),
-                )) as Arc<dyn PhysicalExpr>
-            };
-
-            // Use InListExpr::try_new_from_array() to build an InList with static_filter optimization (hash-based lookup)
-            Ok(Some(Arc::new(InListExpr::try_new_from_array(
-                expr,
-                in_list_array,
-                false,
-                schema,
-            )?)))
-        }
+        PushdownStrategy::InList(in_list_array) => Ok(Some(create_in_list_predicate(
+            on_right,
+            in_list_array,
+            build_lease.map(|lease| lease as Arc<dyn std::any::Any + Send + Sync>),
+            schema,
+        )?)),
         // Use hash table lookup for large build sides
-        PushdownStrategy::Map(hash_map, pruning_bitmap) => {
-            Ok(Some(Arc::new(HashTableLookupExpr::new(
+        PushdownStrategy::Map(hash_map, pruning_bitmap) => Ok(Some(Arc::new(
+            HashTableLookupExpr::new(
                 on_right.to_vec(),
                 random_state.clone(),
                 None,
                 vec![Some(hash_map)],
                 "hash_lookup".to_string(),
                 pruning_bitmap,
-            )?) as Arc<dyn PhysicalExpr>))
-        }
+            )?
+            .with_build_lease(build_lease),
+        )
+            as Arc<dyn PhysicalExpr>)),
         // Empty partition - should not create a filter for this
         PushdownStrategy::Empty => Ok(None),
     }
@@ -317,16 +397,27 @@ pub(crate) enum PushdownStrategy {
     Empty,
 }
 
+impl PushdownStrategy {
+    pub(super) fn bitmap_reserved_bytes(&self) -> usize {
+        match self {
+            Self::Map(_, Some(bitmap)) => bitmap.reserved_bytes(),
+            _ => 0,
+        }
+    }
+}
+
 /// Build-side data reported by a single partition
 pub(crate) enum PartitionBuildData {
     Partitioned {
         partition_id: usize,
         pushdown: PushdownStrategy,
+        build_lease: Option<Arc<JoinBuildData>>,
         bounds: PartitionBounds,
         keys_have_null: bool,
     },
     CollectLeft {
         pushdown: PushdownStrategy,
+        build_lease: Option<Arc<JoinBuildData>>,
         bounds: PartitionBounds,
         keys_have_null: bool,
     },
@@ -337,6 +428,7 @@ pub(crate) enum PartitionBuildData {
 struct PartitionData {
     bounds: PartitionBounds,
     pushdown: PushdownStrategy,
+    build_lease: Option<Arc<JoinBuildData>>,
     /// Whether any build key of this partition is NULL. Decides whether the pushed
     /// filter must keep probe-side NULL rows for a null-equal join to match them.
     keys_have_null: bool,
@@ -526,6 +618,7 @@ impl SharedBuildAccumulator {
                 PartitionBuildData::Partitioned {
                     partition_id,
                     pushdown,
+                    build_lease,
                     bounds,
                     keys_have_null,
                 },
@@ -540,12 +633,14 @@ impl SharedBuildAccumulator {
                 partitions[partition_id] = PartitionStatus::Reported(PartitionData {
                     bounds,
                     pushdown,
+                    build_lease,
                     keys_have_null,
                 });
             }
             (
                 PartitionBuildData::CollectLeft {
                     pushdown,
+                    build_lease,
                     bounds,
                     keys_have_null,
                 },
@@ -559,6 +654,7 @@ impl SharedBuildAccumulator {
                     *data = PartitionStatus::Reported(PartitionData {
                         bounds,
                         pushdown,
+                        build_lease,
                         keys_have_null,
                     });
                 }
@@ -663,11 +759,13 @@ impl SharedBuildAccumulator {
             PartitionStatus::Reported(PartitionData {
                 bounds,
                 pushdown,
+                build_lease,
                 keys_have_null,
             }) => {
                 let membership_expr = create_membership_predicate(
                     &self.on_right,
                     pushdown,
+                    build_lease,
                     &HASH_JOIN_SEED,
                     self.probe_schema.as_ref(),
                 )?;
@@ -717,6 +815,7 @@ impl SharedBuildAccumulator {
                 PartitionStatus::Reported(PartitionData {
                     bounds,
                     pushdown,
+                    build_lease,
                     keys_have_null: partition_keys_have_null,
                 }) => {
                     real_partition_ids.push(partition_id);
@@ -729,7 +828,12 @@ impl SharedBuildAccumulator {
                         PushdownStrategy::Empty => false,
                     };
                     members = members.filter(|_| mergeable).map(|mut members| {
-                        members.push((partition_id, pushdown.clone(), bounds.clone()));
+                        members.push((
+                            partition_id,
+                            pushdown.clone(),
+                            build_lease.clone(),
+                            bounds.clone(),
+                        ));
                         members
                     });
                     merged_bounds = Some(match merged_bounds {
@@ -740,6 +844,7 @@ impl SharedBuildAccumulator {
                     let membership_expr = create_membership_predicate(
                         &self.on_right,
                         pushdown,
+                        build_lease,
                         &HASH_JOIN_SEED,
                         self.probe_schema.as_ref(),
                     )?;
@@ -867,13 +972,18 @@ impl SharedBuildAccumulator {
     /// hash table) and bounds, out of `num_partitions` partitions.
     fn merged_membership_filter(
         &self,
-        members: &[(usize, PushdownStrategy, PartitionBounds)],
+        members: &[(
+            usize,
+            PushdownStrategy,
+            Option<Arc<JoinBuildData>>,
+            PartitionBounds,
+        )],
         merged_bounds: Option<PartitionBounds>,
         num_partitions: usize,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         let lists = members
             .iter()
-            .filter_map(|(_, pushdown, _)| match pushdown {
+            .filter_map(|(_, pushdown, _, _)| match pushdown {
                 PushdownStrategy::InList(values) => Some(values),
                 _ => None,
             })
@@ -893,35 +1003,58 @@ impl SharedBuildAccumulator {
         };
         let membership = if combined_in_list {
             let values = concat(&lists.iter().map(|l| l.as_ref()).collect::<Vec<_>>())?;
-            create_membership_predicate(
-                &self.on_right,
-                PushdownStrategy::InList(values),
-                &HASH_JOIN_SEED,
-                self.probe_schema.as_ref(),
-            )?
-            .expect("an IN list always has a membership predicate")
+            let mut in_list =
+                create_in_list_expr(&self.on_right, values, self.probe_schema.as_ref())?;
+            let shared_leases = in_list.retained_array().map(|retained| {
+                let retained_buffers = array_buffer_addresses(retained.as_ref());
+                members
+                    .iter()
+                    .filter_map(|(_, pushdown, build_lease, _)| {
+                        let PushdownStrategy::InList(list) = pushdown else {
+                            return None;
+                        };
+                        let build_lease = build_lease.as_ref()?;
+                        array_shares_buffer(list.as_ref(), &retained_buffers)
+                            .then(|| Arc::clone(build_lease))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if let Some(shared_leases) = shared_leases.filter(|leases| !leases.is_empty())
+            {
+                in_list = in_list.with_producer_lease(Arc::new(shared_leases));
+            }
+            Arc::new(in_list) as Arc<dyn PhysicalExpr>
         } else {
             // Each probe row is looked up in the table of the partition its key
             // routes to, so the partitions' tables are shared as they are: no
             // merged table to build while every probe stream waits on the filter.
             let mut maps = vec![None; num_partitions];
-            for (partition_id, pushdown, _) in members {
+            let mut build_leases = Vec::new();
+            for (partition_id, pushdown, build_lease, _) in members {
                 maps[*partition_id] = Some(match pushdown {
-                    PushdownStrategy::Map(map, _) => Arc::clone(map),
+                    PushdownStrategy::Map(map, _) => {
+                        if let Some(build_lease) = build_lease {
+                            build_leases.push(Arc::clone(build_lease));
+                        }
+                        Arc::clone(map)
+                    }
                     PushdownStrategy::InList(values) => self.in_list_hash_map(values)?,
                     PushdownStrategy::Empty => {
                         return internal_err!("empty partitions have no members");
                     }
                 });
             }
-            Arc::new(HashTableLookupExpr::new(
-                self.on_right.clone(),
-                HASH_JOIN_SEED,
-                Some(self.partition_router(num_partitions)?),
-                maps,
-                String::from("hash_lookup"),
-                self.merged_pruning_bitmap(members, merged_bounds.as_ref()),
-            )?)
+            Arc::new(
+                HashTableLookupExpr::new(
+                    self.on_right.clone(),
+                    HASH_JOIN_SEED,
+                    Some(self.partition_router(num_partitions)?),
+                    maps,
+                    String::from("hash_lookup"),
+                    self.merged_pruning_bitmap(members, merged_bounds.as_ref()),
+                )?
+                .with_routed_build_leases(build_leases),
+            )
         };
 
         let bounds = merged_bounds
@@ -971,7 +1104,12 @@ impl SharedBuildAccumulator {
     /// predicate already prunes that much.
     fn merged_pruning_bitmap(
         &self,
-        members: &[(usize, PushdownStrategy, PartitionBounds)],
+        members: &[(
+            usize,
+            PushdownStrategy,
+            Option<Arc<JoinBuildData>>,
+            PartitionBounds,
+        )],
         merged_bounds: Option<&PartitionBounds>,
     ) -> Option<Arc<KeyRangeBitmap>> {
         if self.on_right.len() != 1 {
@@ -980,7 +1118,7 @@ impl SharedBuildAccumulator {
         let merged = merged_bounds?.get_column_bounds(0)?;
         let parts = members
             .iter()
-            .map(|(_, pushdown, bounds)| match pushdown {
+            .map(|(_, pushdown, _, bounds)| match pushdown {
                 PushdownStrategy::Map(_, Some(bitmap)) => {
                     Some(KeyRangePart::Bitmap(bitmap))
                 }
@@ -1213,6 +1351,7 @@ mod tests {
     fn reported(pushdown: PushdownStrategy, bounds: PartitionBounds) -> PartitionStatus {
         PartitionStatus::Reported(PartitionData {
             pushdown,
+            build_lease: None,
             bounds,
             keys_have_null: false,
         })
@@ -1364,6 +1503,337 @@ mod tests {
             expr.to_string(),
             "probe_key@0 >= 1 AND probe_key@0 <= 10 AND hash_lookup"
         );
+    }
+
+    fn test_lease(
+        pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
+        values: ArrayRef,
+        reserved: usize,
+    ) -> (Arc<JoinBuildData>, Arc<Map>) {
+        crate::joins::hash_join::exec::test_build_lease(
+            pool,
+            vec![Arc::clone(&values)],
+            vec![values],
+            reserved,
+        )
+    }
+
+    #[test]
+    fn publication_constructor_error_releases_producer_lease() -> Result<()> {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let array: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let (producer, _map) = test_lease(&pool, Arc::clone(&array), 128);
+        let invalid_schema =
+            Schema::new(vec![Field::new("probe_key", DataType::Utf8, false)]);
+        let result = create_membership_predicate(
+            &test_on_right(),
+            PushdownStrategy::InList(array),
+            Some(Arc::clone(&producer)),
+            &HASH_JOIN_SEED,
+            &invalid_schema,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            pool.reserved(),
+            128,
+            "error drops temporary lease but not original owner"
+        );
+        drop(producer);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partitioned_accumulator_retains_reported_build_until_drop() -> Result<()> {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let array: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let (producer, _map) = test_lease(&pool, Arc::clone(&array), 128);
+        let acc = make_partitioned_expr_accumulator_for_test(2);
+        let mut report =
+            Box::pin(acc.report_build_data(PartitionBuildData::Partitioned {
+                partition_id: 0,
+                pushdown: PushdownStrategy::InList(array),
+                build_lease: Some(Arc::clone(&producer)),
+                bounds: no_bounds(),
+                keys_have_null: false,
+            }));
+        assert!(futures::poll!(&mut report).is_pending());
+        drop(report);
+        drop(producer);
+        assert_eq!(
+            pool.reserved(),
+            128,
+            "accumulator must retain an already reported partition after the stream is dropped"
+        );
+        drop(acc);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_routed_membership_retains_shared_map_leases() -> Result<()> {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let values: ArrayRef = Arc::new(arrow::array::StringArray::from(vec!["a", "b"]));
+        let (lease0, map0) = test_lease(&pool, Arc::clone(&values), 128);
+        let (lease1, map1) = test_lease(&pool, Arc::clone(&values), 128);
+        let acc = make_partitioned_expr_accumulator_for_test(2);
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            PartitionStatus::Reported(PartitionData {
+                pushdown: PushdownStrategy::Map(map0, None),
+                build_lease: Some(lease0),
+                bounds: no_bounds(),
+                keys_have_null: false,
+            }),
+            PartitionStatus::Reported(PartitionData {
+                pushdown: PushdownStrategy::Map(map1, None),
+                build_lease: Some(lease1),
+                bounds: no_bounds(),
+                keys_have_null: false,
+            }),
+        ]))?;
+
+        let expr = current_expr(&acc);
+        let lookup = expr
+            .downcast_ref::<HashTableLookupExpr>()
+            .expect("expected merged routed lookup");
+        assert!(
+            lookup.build_key_membership(16, 4096).is_none(),
+            "a routed lookup must not expose one partition's keys as global membership"
+        );
+        let derived = Arc::clone(&expr)
+            .with_new_children(expr.children().into_iter().cloned().collect())?;
+        assert_eq!(pool.reserved(), 256);
+        drop(expr);
+        drop(acc);
+        assert_eq!(
+            pool.reserved(),
+            256,
+            "derived expression retains every shared map lease"
+        );
+        drop(derived);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_routed_skips_lease_for_copied_in_list_map() -> Result<()> {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let map_values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let (map_lease, map) = test_lease(&pool, Arc::clone(&map_values), 128);
+        let in_list_values: ArrayRef = Arc::new(Int32Array::from(vec![3, 4]));
+        let (in_list_lease, _in_list_map) =
+            test_lease(&pool, Arc::clone(&in_list_values), 256);
+        let acc = make_partitioned_expr_accumulator_for_test(2);
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            PartitionStatus::Reported(PartitionData {
+                pushdown: PushdownStrategy::Map(map, None),
+                build_lease: Some(map_lease),
+                bounds: no_bounds(),
+                keys_have_null: false,
+            }),
+            PartitionStatus::Reported(PartitionData {
+                pushdown: PushdownStrategy::InList(in_list_values),
+                build_lease: Some(in_list_lease),
+                bounds: no_bounds(),
+                keys_have_null: false,
+            }),
+        ]))?;
+
+        let expr = current_expr(&acc);
+        let lookup = expr
+            .downcast_ref::<HashTableLookupExpr>()
+            .expect("expected merged routed lookup");
+        assert!(lookup.build_key_membership(16, 4096).is_none());
+        let derived = Arc::clone(&expr)
+            .with_new_children(expr.children().into_iter().cloned().collect())?;
+        assert_eq!(
+            pool.reserved(),
+            128,
+            "only the shared map retains a producer lease; copied IN-list map does not"
+        );
+        drop(expr);
+        drop(acc);
+        assert_eq!(pool.reserved(), 128);
+        drop(derived);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_case_retains_single_map_lease() -> Result<()> {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let (lease, map) = test_lease(&pool, Arc::clone(&values), 128);
+        let acc = make_partitioned_expr_accumulator_for_test(2);
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            PartitionStatus::CanceledUnknown,
+            PartitionStatus::Reported(PartitionData {
+                pushdown: PushdownStrategy::Map(map, None),
+                build_lease: Some(lease),
+                bounds: no_bounds(),
+                keys_have_null: false,
+            }),
+        ]))?;
+
+        let expr = current_expr(&acc);
+        assert_eq!(case_expr(&expr).when_then_expr().len(), 1);
+        let derived = Arc::clone(&expr)
+            .with_new_children(expr.children().into_iter().cloned().collect())?;
+        assert_eq!(pool.reserved(), 128);
+        drop(expr);
+        drop(acc);
+        assert_eq!(
+            pool.reserved(),
+            128,
+            "CASE branch retains its single map lease"
+        );
+        drop(derived);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn combined_in_list_retains_only_shared_producer_buffers() -> Result<()> {
+        use arrow::array::{
+            StringArray, StringViewArray, StringViewBuilder, StructArray,
+        };
+        use arrow::buffer::Buffer;
+        use arrow::datatypes::{FieldRef, Fields};
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let check = |data_type: DataType,
+                     values: [ArrayRef; 2],
+                     expected_reserved: usize|
+         -> Result<()> {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+            let on_right: Vec<PhysicalExprRef> =
+                vec![Arc::new(Column::new("probe_key", 0))];
+            let mut acc = make_accumulator_for_test(
+                AccumulatedBuildData::Partitioned {
+                    partitions: vec![PartitionStatus::Pending; 2],
+                    completed_partitions: 0,
+                },
+                on_right,
+            );
+            acc.probe_schema =
+                Arc::new(Schema::new(vec![Field::new("probe_key", data_type, false)]));
+
+            let (lease0, _) = test_lease(&pool, Arc::clone(&values[0]), 128);
+            let (lease1, _) = test_lease(&pool, Arc::clone(&values[1]), 256);
+            let mut values = values.into_iter();
+            acc.build_filter(FinalizeInput::Partitioned(vec![
+                PartitionStatus::Reported(PartitionData {
+                    pushdown: PushdownStrategy::InList(values.next().unwrap()),
+                    build_lease: Some(lease0),
+                    bounds: no_bounds(),
+                    keys_have_null: false,
+                }),
+                PartitionStatus::Reported(PartitionData {
+                    pushdown: PushdownStrategy::InList(values.next().unwrap()),
+                    build_lease: Some(lease1),
+                    bounds: no_bounds(),
+                    keys_have_null: false,
+                }),
+            ]))?;
+
+            let expr = current_expr(&acc);
+            assert!(
+                expr.downcast_ref::<InListExpr>().is_some(),
+                "combined IN-list partitions should stay merged: {expr}"
+            );
+            let derived = Arc::clone(&expr)
+                .with_new_children(expr.children().into_iter().cloned().collect())?;
+            assert_eq!(pool.reserved(), expected_reserved);
+            drop(expr);
+            drop(acc);
+            assert_eq!(
+                pool.reserved(),
+                expected_reserved,
+                "remapped IN list must retain the same producer leases"
+            );
+            drop(derived);
+            assert_eq!(pool.reserved(), 0);
+            Ok(())
+        };
+
+        let long0: ArrayRef = Arc::new(StringViewArray::from(vec![
+            "0123456789abcdef",
+            "0123456789abcdee",
+        ]));
+        let long1: ArrayRef = Arc::new(StringViewArray::from(vec![
+            "fedcba9876543210",
+            "fedcba9876543211",
+        ]));
+        let inline1: ArrayRef = Arc::new(StringViewArray::from(vec!["short", "tiny"]));
+        let utf8_0: ArrayRef = Arc::new(StringArray::from(vec![
+            "0123456789abcdef",
+            "0123456789abcdee",
+        ]));
+        let utf8_1: ArrayRef = Arc::new(StringArray::from(vec![
+            "fedcba9876543210",
+            "fedcba9876543211",
+        ]));
+
+        check(
+            DataType::Utf8View,
+            [Arc::clone(&long0), Arc::clone(&long1)],
+            384,
+        )?;
+        check(
+            DataType::Utf8View,
+            [Arc::clone(&long0), Arc::clone(&inline1)],
+            128,
+        )?;
+        check(
+            DataType::Utf8,
+            [Arc::clone(&utf8_0), Arc::clone(&utf8_1)],
+            0,
+        )?;
+
+        let mut short_builder = StringViewBuilder::with_capacity(2);
+        short_builder
+            .append_block(Buffer::from_vec(vec![0u8; 32]).slice_with_length(0, 0));
+        short_builder.append_value("short");
+        short_builder.append_value("tiny");
+        let short_with_zero_length_block: ArrayRef = Arc::new(short_builder.finish());
+        check(
+            DataType::Utf8View,
+            [short_with_zero_length_block, Arc::clone(&long1)],
+            384,
+        )?;
+
+        let external_slice = |values: [&str; 4]| -> ArrayRef {
+            Arc::new(StringViewArray::from(values.to_vec()).slice(1, 2))
+        };
+        check(
+            DataType::Utf8View,
+            [
+                external_slice(["0123456789abcdef", "abc", "def", "fedcba9876543210"]),
+                external_slice(["fedcba9876543210", "ghi", "jkl", "0123456789abcdef"]),
+            ],
+            0,
+        )?;
+
+        let fields = Fields::from(vec![Field::new("c0", DataType::Utf8View, true)]);
+        let struct_values = |values: ArrayRef| -> ArrayRef {
+            let pairs: Vec<(FieldRef, ArrayRef)> =
+                fields.iter().cloned().zip([values]).collect();
+            Arc::new(StructArray::from(pairs))
+        };
+        check(
+            DataType::Struct(fields.clone()),
+            [
+                struct_values(Arc::clone(&long0)),
+                struct_values(Arc::clone(&long1)),
+            ],
+            384,
+        )?;
+        Ok(())
     }
 
     /// A hash table holding `keys`, hashed as the build side hashes them.
@@ -1747,6 +2217,7 @@ mod tests {
                 PartitionBuildData::Partitioned {
                     partition_id: 0,
                     pushdown: PushdownStrategy::Empty,
+                    build_lease: None,
                     bounds: PartitionBounds::new(vec![]),
                     keys_have_null: false,
                 },
@@ -1834,6 +2305,7 @@ mod tests {
     ) -> PartitionStatus {
         PartitionStatus::Reported(PartitionData {
             pushdown,
+            build_lease: None,
             bounds,
             keys_have_null: true,
         })

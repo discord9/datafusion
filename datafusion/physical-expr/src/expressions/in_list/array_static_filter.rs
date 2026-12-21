@@ -115,6 +115,10 @@ impl StaticFilter for ArrayStaticFilter {
         self.in_array.null_count()
     }
 
+    fn retained_array(&self) -> Option<&ArrayRef> {
+        Some(&self.in_array)
+    }
+
     /// Checks if values in `v` are contained in the `in_array` using this hash set for lookup.
     fn contains(&self, v: &dyn Array, negated: bool) -> Result<BooleanArray> {
         // Null type comparisons always return null (SQL three-valued logic)
