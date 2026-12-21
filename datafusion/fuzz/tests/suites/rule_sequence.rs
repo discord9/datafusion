@@ -7,11 +7,13 @@
 //! and with a seeded permutation of the rules between the anchor rules, then
 //! compares the results.
 //!
-//! Two oracles cover the generated queries:
+//! Three oracles cover the generated queries:
 //!
-//! - A query that orders by a total-order key before `LIMIT`, or that has no
-//!   `LIMIT` at all, returns rows that are fully determined by the data and the
-//!   query, so both runs must agree on the sorted row multiset.
+//! - A query whose outermost level has a unique total `ORDER BY` returns a
+//!   deterministic row sequence, so both runs must agree row for row in output
+//!   order.
+//! - A query without an outermost total order, including one that only orders a
+//!   subquery, must agree on the sorted row multiset, duplicates included.
 //! - A query with an unordered `LIMIT`/`OFFSET` returns an arbitrary subset, but
 //!   the number of rows is deterministic: both runs must agree on the count, and
 //!   the count must be `min(n, rows)` (`max(0, min(n, rows - k))` with an
@@ -92,13 +94,13 @@ impl FuzzTest for RuleSequenceFuzzer {
             sql: &query.sql,
         };
 
-        let default = run_query(dataset, None, &query.sql)
+        let mut default = run_query(dataset, None, &query.sql)
             .await
             .map_err(|error| case_failure(&details, "default rule order", error))?;
 
         let rules = shuffled_rules(&mut rng)?;
         let rule_order = rule_order(&rules);
-        let shuffled = run_query(dataset, Some(rules), &query.sql)
+        let mut shuffled = run_query(dataset, Some(rules), &query.sql)
             .await
             .map_err(|error| case_failure(&details, &rule_order, error))?;
 
@@ -106,17 +108,23 @@ impl FuzzTest for RuleSequenceFuzzer {
             .map_err(|error| case_failure(&details, &rule_order, error))?;
 
         match &query.oracle {
-            Oracle::RowMultiset => {
-                if default.rows != shuffled.rows {
+            oracle @ (Oracle::Ordered | Oracle::Multiset) => {
+                if !oracle.rows_match(&mut default.rows, &mut shuffled.rows) {
+                    let headline = if matches!(oracle, Oracle::Ordered) {
+                        "reordering the physical optimizer rules changed the result \
+                         row order"
+                    } else {
+                        "reordering the physical optimizer rules changed the results"
+                    };
                     return Err(mismatch(
-                        "reordering the physical optimizer rules changed the results",
+                        headline,
                         &details,
                         &rule_order,
-                        &multiset_report(&default, &shuffled),
+                        &rows_report(&default, &shuffled),
                     ));
                 }
             }
-            Oracle::RowCount(count) => {
+            Oracle::Count(count) => {
                 let source_rows = match &count.source {
                     CountSource::TableT1 => dataset.t1_rows,
                     CountSource::Query(sql) => count_rows(&dataset.state, sql)
@@ -216,29 +224,57 @@ struct Query {
 }
 
 impl Query {
-    /// A query whose result rows are fully determined by the data and the query.
+    /// A query whose outermost `ORDER BY` is a unique total order, so the raw
+    /// output row sequence is fully determined.
+    fn ordered(sql: String) -> Self {
+        Self {
+            sql,
+            oracle: Oracle::Ordered,
+        }
+    }
+
+    /// A query whose result rows are fully determined, but only as a multiset.
     fn multiset(sql: String) -> Self {
         Self {
             sql,
-            oracle: Oracle::RowMultiset,
+            oracle: Oracle::Multiset,
         }
     }
 }
 
 /// How a case compares the two executions.
 enum Oracle {
-    /// Every result row is determined, so the sorted row multisets must match.
-    RowMultiset,
+    /// The outermost query has a unique total `ORDER BY`, so the raw row
+    /// sequence must match.
+    Ordered,
+    /// No outermost total order, so the sorted row multiset must match,
+    /// duplicates included.
+    Multiset,
     /// `LIMIT`/`OFFSET` without a total ordering: which rows come back is
     /// arbitrary, but how many come back is not.
-    RowCount(CountExpectation),
+    Count(CountExpectation),
 }
 
 impl Oracle {
     fn kind(&self) -> &'static str {
         match self {
-            Self::RowMultiset => "row multiset (total order, or no LIMIT)",
-            Self::RowCount(_) => "row count (unordered LIMIT/OFFSET)",
+            Self::Ordered => "row sequence (outer total order)",
+            Self::Multiset => "row multiset (no outer total order)",
+            Self::Count(_) => "row count (unordered LIMIT/OFFSET)",
+        }
+    }
+
+    /// Compares the two row lists for the row oracles, sorting both in place
+    /// for the multiset oracle.
+    fn rows_match(&self, default: &mut [String], shuffled: &mut [String]) -> bool {
+        match self {
+            Self::Ordered => default == shuffled,
+            Self::Multiset => {
+                default.sort_unstable();
+                shuffled.sort_unstable();
+                default == shuffled
+            }
+            Self::Count(_) => unreachable!("row count uses its own oracle"),
         }
     }
 }
@@ -265,14 +301,14 @@ enum CountSource {
     Query(String),
 }
 
-/// One query's plan and its results as a sorted row multiset.
+/// One query's plan and its result rows in output order.
 struct Execution {
     plan: Arc<dyn ExecutionPlan>,
     plan_text: String,
     rows: Vec<String>,
 }
 
-fn multiset_report(default: &Execution, shuffled: &Execution) -> String {
+fn rows_report(default: &Execution, shuffled: &Execution) -> String {
     let first_difference = default
         .rows
         .iter()
@@ -338,7 +374,7 @@ async fn run_query(
     Ok(Execution {
         plan,
         plan_text,
-        rows: sorted_rows(&batches)?,
+        rows: result_rows(&batches)?,
     })
 }
 
@@ -363,7 +399,7 @@ async fn count_rows(state: &SessionState, sql: &str) -> Result<usize> {
     Ok(rows)
 }
 
-fn sorted_rows(batches: &[RecordBatch]) -> Result<Vec<String>> {
+fn result_rows(batches: &[RecordBatch]) -> Result<Vec<String>> {
     let mut rows = Vec::new();
     for batch in batches {
         for row in 0..batch.num_rows() {
@@ -374,7 +410,6 @@ fn sorted_rows(batches: &[RecordBatch]) -> Result<Vec<String>> {
             rows.push(values.join(", "));
         }
     }
-    rows.sort_unstable();
     Ok(rows)
 }
 
@@ -416,10 +451,10 @@ fn rule_order(rules: &[Arc<dyn PhysicalOptimizerRule + Send + Sync>]) -> String 
 
 fn random_query(rng: &mut StdRng) -> Query {
     match rng.random_range(0..7) {
-        0 => Query::multiset(projection_sql(rng)),
-        1 => Query::multiset(aggregate_sql(rng)),
-        2 => Query::multiset(join_sql(rng)),
-        3 => Query::multiset(union_sql(rng)),
+        0 => projection_sql(rng),
+        1 => aggregate_sql(rng),
+        2 => join_sql(rng),
+        3 => union_sql(rng),
         4 => Query::multiset(subquery_sql(rng)),
         5 => unordered_limit_sql(rng),
         6 => unordered_union_limit_sql(rng),
@@ -427,17 +462,19 @@ fn random_query(rng: &mut StdRng) -> Query {
     }
 }
 
-fn projection_sql(rng: &mut StdRng) -> String {
+fn projection_sql(rng: &mut StdRng) -> Query {
     let mut sql = format!("SELECT {} FROM t1", columns(rng, &["a", "b", "c"]));
     push_filter(&mut sql, t1_filter(rng));
     if rng.random_bool(0.6) {
         sql.push_str(" ORDER BY a ");
         sql.push_str(&limit_clause(rng));
+        Query::ordered(sql)
+    } else {
+        Query::multiset(sql)
     }
-    sql
 }
 
-fn aggregate_sql(rng: &mut StdRng) -> String {
+fn aggregate_sql(rng: &mut StdRng) -> Query {
     let group = ["b", "c"][rng.random_range(0..2)];
     let aggregate = [
         "count(*)", "count(b)", "sum(a)", "sum(b)", "min(b)", "max(b)",
@@ -451,19 +488,23 @@ fn aggregate_sql(rng: &mut StdRng) -> String {
     if rng.random_bool(0.5) {
         let _ = write!(sql, " ORDER BY {group} ");
         sql.push_str(&limit_clause(rng));
+        Query::ordered(sql)
+    } else {
+        Query::multiset(sql)
     }
-    sql
 }
 
-fn join_sql(rng: &mut StdRng) -> String {
+fn join_sql(rng: &mut StdRng) -> Query {
     let mut sql =
         String::from("SELECT t1.a, t1.b, t1.c, t2.d FROM t1 JOIN t2 ON t1.a = t2.a");
     push_filter(&mut sql, join_filter(rng));
     if rng.random_bool(0.5) {
         sql.push_str(" ORDER BY t1.a, t2.d ");
         sql.push_str(&limit_clause(rng));
+        Query::ordered(sql)
+    } else {
+        Query::multiset(sql)
     }
-    sql
 }
 
 fn join_filter(rng: &mut StdRng) -> Option<String> {
@@ -481,7 +522,7 @@ fn join_filter(rng: &mut StdRng) -> Option<String> {
     })
 }
 
-fn union_sql(rng: &mut StdRng) -> String {
+fn union_sql(rng: &mut StdRng) -> Query {
     let mut sql = String::from("SELECT * FROM (SELECT a AS k, b AS v FROM t1");
     push_filter(&mut sql, t1_filter(rng));
     sql.push_str(" UNION ALL SELECT d AS k, a AS v FROM t2");
@@ -490,8 +531,10 @@ fn union_sql(rng: &mut StdRng) -> String {
     if rng.random_bool(0.5) {
         sql.push_str(" ORDER BY k ");
         sql.push_str(&limit_clause(rng));
+        Query::ordered(sql)
+    } else {
+        Query::multiset(sql)
     }
-    sql
 }
 
 fn subquery_sql(rng: &mut StdRng) -> String {
@@ -523,7 +566,7 @@ fn unordered_limit_sql(rng: &mut StdRng) -> Query {
     sql.push_str(&limit_offset_clause(limit, offset));
     Query {
         sql,
-        oracle: Oracle::RowCount(CountExpectation {
+        oracle: Oracle::Count(CountExpectation {
             limit,
             offset,
             source,
@@ -561,7 +604,7 @@ fn unordered_union_limit_sql(rng: &mut StdRng) -> Query {
     sql.push_str(&limit_offset_clause(limit, offset));
     Query {
         sql,
-        oracle: Oracle::RowCount(CountExpectation {
+        oracle: Oracle::Count(CountExpectation {
             limit,
             offset,
             source: CountSource::Query(count_sql),
@@ -722,4 +765,42 @@ fn random_t2(rng: &mut StdRng, t1_id_bound: i32) -> Result<Vec<Vec<RecordBatch>>
         partitions.push(vec![batch]);
     }
     Ok(partitions)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::Int32Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use datafusion_common::Result;
+
+    use super::{Oracle, result_rows};
+
+    fn rows(values: &[i32]) -> Result<Vec<String>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(values.to_vec()))],
+        )?;
+        result_rows(&[batch])
+    }
+
+    #[test]
+    fn rule_sequence_ordered_oracle_rejects_reordered_rows() -> Result<()> {
+        let mut default = rows(&[2, 1])?;
+        let mut shuffled = rows(&[1, 2])?;
+        assert!(!Oracle::Ordered.rows_match(&mut default, &mut shuffled));
+        assert!(Oracle::Multiset.rows_match(&mut default, &mut shuffled));
+        Ok(())
+    }
+
+    #[test]
+    fn rule_sequence_multiset_oracle_rejects_duplicate_count_change() -> Result<()> {
+        let mut default = rows(&[1, 1])?;
+        let mut shuffled = rows(&[1])?;
+        assert!(!Oracle::Multiset.rows_match(&mut default, &mut shuffled));
+        Ok(())
+    }
 }
