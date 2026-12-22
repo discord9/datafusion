@@ -92,7 +92,7 @@ impl<'a> DependencyEnumerator<'a> {
         self.seen.entry(target).or_default().insert(dep)
     }
 
-    /// This function recursively analyzes the dependencies of the given sort
+    /// This function iteratively analyzes the dependencies of the given sort
     /// expression within the given dependency map to construct lexicographical
     /// orderings that include the sort expression and its dependencies.
     ///
@@ -113,32 +113,52 @@ impl<'a> DependencyEnumerator<'a> {
         referred_sort_expr: &'a PhysicalSortExpr,
         dependency_map: &'a DependencyMap,
     ) -> Vec<LexOrdering> {
-        let node = dependency_map
-            .get(referred_sort_expr)
-            .expect("`referred_sort_expr` should be inside `dependency_map`");
-        // Since we work on intermediate nodes, we are sure `node.target` exists.
-        let target = node.target.as_ref().unwrap();
+        let lookup = |sort_expr: &'a PhysicalSortExpr| {
+            let node = dependency_map
+                .get(sort_expr)
+                .expect("`referred_sort_expr` should be inside `dependency_map`");
+            (node.target.as_ref().unwrap(), &node.dependencies)
+        };
+
+        let (root_target, root_dependencies) = lookup(referred_sort_expr);
         // An empty dependency means the referred_sort_expr represents a global ordering.
         // Return its projected version, which is the target_expression.
-        if node.dependencies.is_empty() {
-            return vec![[target.clone()].into()];
+        if root_dependencies.is_empty() {
+            return vec![[root_target.clone()].into()];
         }
 
-        node.dependencies
-            .iter()
-            .flat_map(|dep| {
-                let mut orderings = if self.insert(target, dep) {
-                    self.construct_orderings(dep, dependency_map)
-                } else {
-                    vec![]
-                };
+        let mut orderings = Vec::new();
+        let mut stack = vec![(root_target, root_dependencies.iter())];
 
-                for ordering in orderings.iter_mut() {
-                    ordering.push(target.clone());
+        loop {
+            let next = stack.last_mut().and_then(|(target, dependencies)| {
+                dependencies.next().map(|dep| (*target, dep))
+            });
+            let Some((target, dep)) = next else {
+                if stack.is_empty() {
+                    break;
                 }
-                orderings
-            })
-            .collect()
+                stack.pop();
+                continue;
+            };
+
+            if !self.insert(target, dep) {
+                continue;
+            }
+
+            let (leaf_target, dependencies) = lookup(dep);
+            if dependencies.is_empty() {
+                let mut ordering: LexOrdering = [leaf_target.clone()].into();
+                for (ancestor, _) in stack.iter().rev() {
+                    ordering.push((*ancestor).clone());
+                }
+                orderings.push(ordering);
+            } else {
+                stack.push((leaf_target, dependencies.iter()));
+            }
+        }
+
+        orderings
     }
 }
 
@@ -1920,5 +1940,74 @@ mod tests {
         assert!(sorted_orderings(&projected).is_empty());
         assert!(seen[0].lock().unwrap().is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn construct_orderings_handles_deep_linear_dependency_chain() -> Result<()> {
+        const DEPTH: usize = 2048;
+        let sort_exprs = (0..DEPTH)
+            .map(|i| {
+                PhysicalSortExpr::new_default(Arc::new(Column::new(&format!("c{i}"), i)))
+            })
+            .collect::<Vec<_>>();
+        let mut dependency_map = DependencyMap::default();
+        for i in 0..DEPTH {
+            dependency_map.insert(
+                sort_exprs[i].clone(),
+                Some(sort_exprs[i].clone()),
+                (i > 0).then(|| sort_exprs[i - 1].clone()),
+            );
+        }
+
+        let orderings =
+            construct_prefix_orderings(&sort_exprs[DEPTH - 1], &dependency_map);
+
+        assert_eq!(orderings.len(), 1);
+        assert_eq!(&orderings[0][..], &sort_exprs[..DEPTH - 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn construct_orderings_preserves_branch_order_and_skips_seen_edges() {
+        let sort_expr = |name: &str, index: usize| {
+            PhysicalSortExpr::new_default(Arc::new(Column::new(name, index)))
+        };
+        let r = sort_expr("r", 0);
+        let a = sort_expr("a", 1);
+        let b = sort_expr("b", 2);
+        let c = sort_expr("c", 3);
+        let d = sort_expr("d", 4);
+        let e = sort_expr("e", 5);
+
+        let graph: [(&PhysicalSortExpr, &[&PhysicalSortExpr]); 6] = [
+            (&r, &[&a, &b]),
+            (&a, &[&c, &d]),
+            (&b, &[&c, &d]),
+            (&c, &[&e]),
+            (&d, &[]),
+            (&e, &[]),
+        ];
+        let mut dependency_map = DependencyMap::default();
+        for (node, dependencies) in graph {
+            dependency_map.insert((*node).clone(), Some((*node).clone()), None);
+            for dep in dependencies {
+                dependency_map.insert((*node).clone(), None, Some((*dep).clone()));
+            }
+        }
+
+        let actual = DependencyEnumerator::new()
+            .construct_orderings(&r, &dependency_map)
+            .iter()
+            .map(|ordering| ordering.to_vec())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            actual,
+            vec![
+                vec![e.clone(), c.clone(), a.clone(), r.clone()],
+                vec![d.clone(), a.clone(), r.clone()],
+                vec![d.clone(), b.clone(), r],
+            ]
+        );
     }
 }
