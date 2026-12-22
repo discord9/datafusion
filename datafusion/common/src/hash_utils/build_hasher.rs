@@ -18,8 +18,6 @@ use crate::cast::{
 };
 use crate::error::Result;
 use crate::error::{_internal_datafusion_err, _internal_err};
-#[cfg(not(feature = "force_hash_collisions"))]
-use crate::float_semantics::hash_input;
 #[cfg(feature = "force_hash_collisions")]
 use arrow::array::Array;
 #[cfg(not(feature = "force_hash_collisions"))]
@@ -161,7 +159,7 @@ macro_rules! build_hasher_hash_float_value {
         $(#[cfg(not(feature = "force_hash_collisions"))]
         impl BuildHasherHashValue for $t {
             fn hash_one_with_hasher<S: BuildHasher>(&self, state: &S) -> u64 {
-                state.hash_one(hash_input(*self).to_bits())
+                state.hash_one(self.to_bits())
             }
         })+
     };
