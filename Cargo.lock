@@ -2314,6 +2314,7 @@ dependencies = [
 name = "datafusion-functions-aggregate"
 version = "57.0.0-dev"
 dependencies = [
+ "allocator-api2",
  "arrow",
  "arrow-select",
  "criterion",

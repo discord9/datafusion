@@ -1504,4 +1504,662 @@ mod tests {
             "interpolation should split into two additive parts without overflowing"
         );
     }
+
+    use std::hint::black_box;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use allocator_api2::alloc::{AllocError, Allocator, Global, Layout};
+    use allocator_api2::vec::Vec as AllocVec;
+
+    type BaselineGroups = PercentileContGroupsAccumulator<Float64Type, FloatInterpolator>;
+
+    #[derive(Clone, Copy, Debug)]
+    struct TrackingAllocator<'a> {
+        bytes: &'a AtomicUsize,
+    }
+
+    // SAFETY: every method forwards the caller's pointer and layouts to
+    // `Global` unchanged and returns `Global`'s result, so `Global` upholds
+    // all `Allocator` safety requirements. The counter is bookkeeping only
+    // and does not affect allocation, deallocation, or initialization.
+    unsafe impl<'a> Allocator for TrackingAllocator<'a> {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            let ptr = Global.allocate(layout)?;
+            let _previous = self.bytes.fetch_add(layout.size(), Ordering::Relaxed);
+            Ok(ptr)
+        }
+
+        fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            let ptr = Global.allocate_zeroed(layout)?;
+            let _previous = self.bytes.fetch_add(layout.size(), Ordering::Relaxed);
+            Ok(ptr)
+        }
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            // SAFETY: the caller upholds the `Allocator::deallocate` contract;
+            // forwarding to `Global` preserves it.
+            unsafe { Global.deallocate(ptr, layout) };
+            let _previous = self.bytes.fetch_sub(layout.size(), Ordering::Relaxed);
+        }
+
+        unsafe fn grow(
+            &self,
+            ptr: NonNull<u8>,
+            old_layout: Layout,
+            new_layout: Layout,
+        ) -> Result<NonNull<[u8]>, AllocError> {
+            // SAFETY: forwarded unchanged from the caller to `Global`.
+            let ptr = unsafe { Global.grow(ptr, old_layout, new_layout) }?;
+            let _previous = self
+                .bytes
+                .fetch_add(new_layout.size() - old_layout.size(), Ordering::Relaxed);
+            Ok(ptr)
+        }
+
+        unsafe fn grow_zeroed(
+            &self,
+            ptr: NonNull<u8>,
+            old_layout: Layout,
+            new_layout: Layout,
+        ) -> Result<NonNull<[u8]>, AllocError> {
+            // SAFETY: forwarded unchanged from the caller to `Global`.
+            let ptr = unsafe { Global.grow_zeroed(ptr, old_layout, new_layout) }?;
+            let _previous = self
+                .bytes
+                .fetch_add(new_layout.size() - old_layout.size(), Ordering::Relaxed);
+            Ok(ptr)
+        }
+
+        unsafe fn shrink(
+            &self,
+            ptr: NonNull<u8>,
+            old_layout: Layout,
+            new_layout: Layout,
+        ) -> Result<NonNull<[u8]>, AllocError> {
+            // SAFETY: forwarded unchanged from the caller to `Global`.
+            let ptr = unsafe { Global.shrink(ptr, old_layout, new_layout) }?;
+            let _previous = self
+                .bytes
+                .fetch_sub(old_layout.size() - new_layout.size(), Ordering::Relaxed);
+            Ok(ptr)
+        }
+    }
+
+    struct TestBatch {
+        values: ArrayRef,
+        group_indices: Vec<usize>,
+        total_num_groups: usize,
+    }
+
+    struct StorageScenario {
+        name: &'static str,
+        batches: Vec<TestBatch>,
+    }
+
+    fn make_test_batch(
+        value_offset: usize,
+        group_indices: Vec<usize>,
+        total_num_groups: usize,
+    ) -> TestBatch {
+        let values = (0..group_indices.len())
+            .map(|row| (value_offset + row) as f64 * 0.25 - 7.5)
+            .collect::<Vec<_>>();
+        let values: ArrayRef = Arc::new(Float64Array::from(values));
+        TestBatch {
+            values,
+            group_indices,
+            total_num_groups,
+        }
+    }
+
+    fn storage_accounting_scenarios() -> Vec<StorageScenario> {
+        let mut scenarios = Vec::new();
+
+        let mut small_batches = Vec::new();
+        let mut value_offset = 0;
+        for batch_index in 0..8 {
+            let total_num_groups = (batch_index + 1) * 2;
+            let group_indices = (0..16)
+                .map(|row| (row + batch_index) % total_num_groups)
+                .collect();
+            small_batches.push(make_test_batch(
+                value_offset,
+                group_indices,
+                total_num_groups,
+            ));
+            value_offset += 16;
+        }
+        scenarios.push(StorageScenario {
+            name: "small_groups",
+            batches: small_batches,
+        });
+
+        let many_groups = 4096;
+        let mut sparse_batches = Vec::new();
+        let mut value_offset = 0;
+        sparse_batches.push(make_test_batch(
+            value_offset,
+            (0..many_groups).collect(),
+            many_groups,
+        ));
+        value_offset += many_groups;
+        for batch_index in 0..32 {
+            let group_indices = (0..64).map(|row| (row + batch_index * 3) % 16).collect();
+            sparse_batches.push(make_test_batch(
+                value_offset,
+                group_indices,
+                many_groups,
+            ));
+            value_offset += 64;
+        }
+        scenarios.push(StorageScenario {
+            name: "many_groups_sparse",
+            batches: sparse_batches,
+        });
+
+        let dense_groups = 512;
+        let dense_rows_per_batch = 1024;
+        let mut dense_batches = Vec::new();
+        let mut value_offset = 0;
+        for batch_index in 0..16 {
+            let group_indices = (0..dense_rows_per_batch)
+                .map(|row| (row + batch_index) % dense_groups)
+                .collect();
+            dense_batches.push(make_test_batch(
+                value_offset,
+                group_indices,
+                dense_groups,
+            ));
+            value_offset += dense_rows_per_batch;
+        }
+        scenarios.push(StorageScenario {
+            name: "dense",
+            batches: dense_batches,
+        });
+
+        scenarios
+    }
+
+    // Storage-only kernels: they reuse `accumulate` but are not
+    // `GroupsAccumulator` implementations.
+    struct ManualIncrementalGroups {
+        groups: Vec<Vec<f64>>,
+        retained_bytes: usize,
+    }
+
+    impl ManualIncrementalGroups {
+        fn new() -> Self {
+            Self {
+                groups: Vec::new(),
+                retained_bytes: 0,
+            }
+        }
+
+        fn update_batch(
+            &mut self,
+            values: &[ArrayRef],
+            group_indices: &[usize],
+            total_num_groups: usize,
+        ) -> Result<()> {
+            let values = values[0].as_primitive::<Float64Type>();
+
+            let old_len = self.groups.len();
+            if total_num_groups < old_len {
+                for group in &self.groups[total_num_groups..] {
+                    self.retained_bytes -= group.capacity() * size_of::<f64>();
+                }
+            }
+            let old_outer_capacity = self.groups.capacity();
+            self.groups.resize(total_num_groups, Vec::new());
+            self.retained_bytes +=
+                (self.groups.capacity() - old_outer_capacity) * size_of::<Vec<f64>>();
+
+            let mut added_inner_bytes = 0;
+            accumulate(group_indices, values, None, |group_index, new_value| {
+                let group = &mut self.groups[group_index];
+                let old_capacity = group.capacity();
+                group.push(new_value);
+                added_inner_bytes += (group.capacity() - old_capacity) * size_of::<f64>();
+            });
+            self.retained_bytes += added_inner_bytes;
+            Ok(())
+        }
+    }
+
+    struct TrackingGroups<'a> {
+        groups: AllocVec<AllocVec<f64, TrackingAllocator<'a>>, TrackingAllocator<'a>>,
+        allocator: TrackingAllocator<'a>,
+    }
+
+    impl<'a> TrackingGroups<'a> {
+        fn new(allocator: TrackingAllocator<'a>) -> Self {
+            Self {
+                groups: AllocVec::new_in(allocator),
+                allocator,
+            }
+        }
+
+        fn update_batch(
+            &mut self,
+            values: &[ArrayRef],
+            group_indices: &[usize],
+            total_num_groups: usize,
+        ) -> Result<()> {
+            let values = values[0].as_primitive::<Float64Type>();
+            let allocator = self.allocator;
+            self.groups
+                .resize(total_num_groups, AllocVec::new_in(allocator));
+            accumulate(group_indices, values, None, |group_index, new_value| {
+                self.groups[group_index].push(new_value);
+            });
+            Ok(())
+        }
+    }
+
+    trait ExperimentalKernel {
+        fn update(&mut self, batch: &TestBatch) -> Result<()>;
+        fn size(&self) -> usize;
+    }
+
+    impl ExperimentalKernel
+        for PercentileContGroupsAccumulator<Float64Type, FloatInterpolator>
+    {
+        fn update(&mut self, batch: &TestBatch) -> Result<()> {
+            GroupsAccumulator::update_batch(
+                self,
+                std::slice::from_ref(&batch.values),
+                &batch.group_indices,
+                None,
+                batch.total_num_groups,
+            )
+        }
+
+        fn size(&self) -> usize {
+            GroupsAccumulator::size(self)
+        }
+    }
+
+    impl ExperimentalKernel for ManualIncrementalGroups {
+        fn update(&mut self, batch: &TestBatch) -> Result<()> {
+            self.update_batch(
+                std::slice::from_ref(&batch.values),
+                &batch.group_indices,
+                batch.total_num_groups,
+            )
+        }
+
+        fn size(&self) -> usize {
+            self.retained_bytes
+        }
+    }
+
+    impl<'a> ExperimentalKernel for TrackingGroups<'a> {
+        fn update(&mut self, batch: &TestBatch) -> Result<()> {
+            self.update_batch(
+                std::slice::from_ref(&batch.values),
+                &batch.group_indices,
+                batch.total_num_groups,
+            )
+        }
+
+        fn size(&self) -> usize {
+            self.allocator.bytes.load(Ordering::Relaxed)
+        }
+    }
+
+    fn baseline_groups_accumulator() -> BaselineGroups {
+        PercentileContGroupsAccumulator::<Float64Type, FloatInterpolator>::new(
+            PercentileParam {
+                aggregate_fn_name: "PERCENTILE_CONT".to_string(),
+                state: PercentileParamState::Resolved(0.5),
+                is_desc: false,
+            },
+            DataType::Float64,
+        )
+    }
+
+    fn verify_per_batch_state(
+        scenario: &str,
+        batch_index: usize,
+        baseline: &BaselineGroups,
+        manual: &ManualIncrementalGroups,
+        tracking: &TrackingGroups<'_>,
+    ) {
+        let baseline_size = GroupsAccumulator::size(baseline);
+        let manual_size = manual.size();
+        let tracking_size = tracking.size();
+
+        assert_eq!(
+            manual.groups.len(),
+            baseline.group_values.len(),
+            "scenario={scenario} batch={batch_index}: manual group count"
+        );
+        assert_eq!(
+            tracking.groups.len(),
+            baseline.group_values.len(),
+            "scenario={scenario} batch={batch_index}: tracking group count"
+        );
+
+        let mut baseline_inner_bytes = 0;
+        let mut manual_inner_bytes = 0;
+        let mut tracking_inner_bytes = 0;
+        for (group_index, baseline_group) in baseline.group_values.iter().enumerate() {
+            let manual_group = &manual.groups[group_index];
+            let tracking_group = &tracking.groups[group_index];
+            assert_eq!(
+                baseline_group.as_slice(),
+                manual_group.as_slice(),
+                "scenario={scenario} batch={batch_index} group={group_index}: manual contents"
+            );
+            assert_eq!(
+                baseline_group.as_slice(),
+                tracking_group.as_slice(),
+                "scenario={scenario} batch={batch_index} group={group_index}: tracking contents"
+            );
+            assert_eq!(
+                baseline_group.capacity(),
+                manual_group.capacity(),
+                "scenario={scenario} batch={batch_index} group={group_index}: manual capacity"
+            );
+            assert_eq!(
+                baseline_group.capacity(),
+                tracking_group.capacity(),
+                "scenario={scenario} batch={batch_index} group={group_index}: tracking capacity"
+            );
+            baseline_inner_bytes += baseline_group.capacity() * size_of::<f64>();
+            manual_inner_bytes += manual_group.capacity() * size_of::<f64>();
+            tracking_inner_bytes += tracking_group.capacity() * size_of::<f64>();
+        }
+
+        assert_eq!(
+            manual_inner_bytes, baseline_inner_bytes,
+            "scenario={scenario} batch={batch_index}: manual inner bytes"
+        );
+        assert_eq!(
+            tracking_inner_bytes, baseline_inner_bytes,
+            "scenario={scenario} batch={batch_index}: tracking inner bytes"
+        );
+
+        let baseline_descriptor_bytes = size_of::<Vec<f64>>();
+        let tracking_descriptor_bytes = size_of::<AllocVec<f64, TrackingAllocator<'_>>>();
+        let baseline_outer_bytes =
+            baseline.group_values.capacity() * baseline_descriptor_bytes;
+        let manual_outer_bytes = manual.groups.capacity() * size_of::<Vec<f64>>();
+        let tracking_outer_bytes = tracking.groups.capacity() * tracking_descriptor_bytes;
+
+        assert_eq!(
+            manual.groups.capacity(),
+            baseline.group_values.capacity(),
+            "scenario={scenario} batch={batch_index}: manual outer capacity"
+        );
+        assert_eq!(
+            tracking.groups.capacity(),
+            baseline.group_values.capacity(),
+            "scenario={scenario} batch={batch_index}: tracking outer capacity"
+        );
+        assert_eq!(
+            baseline_size,
+            baseline_inner_bytes + baseline_outer_bytes,
+            "scenario={scenario} batch={batch_index}: baseline size"
+        );
+        assert_eq!(
+            manual_size,
+            manual_inner_bytes + manual_outer_bytes,
+            "scenario={scenario} batch={batch_index}: manual size"
+        );
+        assert_eq!(
+            manual_size, baseline_size,
+            "scenario={scenario} batch={batch_index}: manual vs baseline size"
+        );
+        assert_eq!(
+            tracking_size,
+            tracking_inner_bytes + tracking_outer_bytes,
+            "scenario={scenario} batch={batch_index}: tracking size"
+        );
+        assert!(
+            tracking_size >= baseline_size,
+            "scenario={scenario} batch={batch_index}: tracking size below baseline"
+        );
+        assert_eq!(
+            tracking_size - baseline_size,
+            tracking_outer_bytes - baseline_outer_bytes,
+            "scenario={scenario} batch={batch_index}: outer descriptor delta \
+             baseline_descriptor={baseline_descriptor_bytes} \
+             tracking_descriptor={tracking_descriptor_bytes}"
+        );
+    }
+
+    #[test]
+    fn percentile_cont_groups_storage_accounting_matches_accumulator() {
+        for scenario in storage_accounting_scenarios() {
+            let scenario_name = scenario.name;
+            let counter = AtomicUsize::new(0);
+            {
+                let mut baseline = baseline_groups_accumulator();
+                let mut manual = ManualIncrementalGroups::new();
+                let mut tracking =
+                    TrackingGroups::new(TrackingAllocator { bytes: &counter });
+
+                for (batch_index, batch) in scenario.batches.iter().enumerate() {
+                    baseline.update(batch).unwrap();
+                    manual.update(batch).unwrap();
+                    tracking.update(batch).unwrap();
+                    verify_per_batch_state(
+                        scenario_name,
+                        batch_index,
+                        &baseline,
+                        &manual,
+                        &tracking,
+                    );
+                    assert_eq!(
+                        counter.load(Ordering::Relaxed),
+                        tracking.size(),
+                        "scenario={scenario_name} batch={batch_index}: shared counter"
+                    );
+                }
+            }
+            assert_eq!(
+                counter.load(Ordering::Relaxed),
+                0,
+                "scenario={scenario_name} tracking allocator bytes not released on drop"
+            );
+        }
+    }
+
+    fn median_duration(mut samples: Vec<Duration>) -> Duration {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    fn measure_update_and_size<K, F>(
+        make_kernel: F,
+        batches: &[TestBatch],
+        rounds: usize,
+    ) -> (Duration, usize)
+    where
+        K: ExperimentalKernel,
+        F: Fn() -> K,
+    {
+        let mut samples = Vec::with_capacity(rounds);
+        let mut final_bytes = 0;
+        for _ in 0..rounds {
+            let mut kernel = make_kernel();
+            let start = Instant::now();
+            for batch in black_box(batches) {
+                kernel.update(batch).unwrap();
+                final_bytes = kernel.size();
+                let _ignored = black_box(final_bytes);
+            }
+            black_box(&kernel);
+            samples.push(start.elapsed());
+        }
+        (median_duration(samples), final_bytes)
+    }
+
+    fn measure_size_only<K, F>(
+        make_kernel: F,
+        batches: &[TestBatch],
+        rounds: usize,
+        repetitions: usize,
+    ) -> Duration
+    where
+        K: ExperimentalKernel,
+        F: Fn() -> K,
+    {
+        let size_calls = repetitions * batches.len();
+        let mut samples = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let mut kernel = make_kernel();
+            for batch in batches {
+                kernel.update(batch).unwrap();
+            }
+            let start = Instant::now();
+            for _ in 0..size_calls {
+                let _ignored = black_box(black_box(&kernel).size());
+            }
+            samples.push(start.elapsed());
+        }
+        median_duration(samples)
+    }
+
+    fn report_kernel_times(
+        kernel: &str,
+        batch_count: usize,
+        update_and_size: Duration,
+        final_bytes: usize,
+        size_only: Duration,
+        size_calls: usize,
+    ) {
+        let update_and_size_us = update_and_size.as_secs_f64() * 1e6;
+        let update_and_size_us_per_batch = update_and_size_us / batch_count as f64;
+        let size_only_ms = size_only.as_secs_f64() * 1e3;
+        let size_only_ns_per_call = size_only.as_secs_f64() * 1e9 / size_calls as f64;
+        println!(
+            "  {kernel:<8} update+size median={update_and_size_us:>10.2} us \
+             ({update_and_size_us_per_batch:.2} us/batch) \
+             size-only median={size_only_ms:>8.4} ms ({size_only_ns_per_call:.2} ns/call) \
+             final_bytes={final_bytes}"
+        );
+    }
+
+    #[test]
+    #[ignore = "local experimental benchmark: run explicitly with --ignored --nocapture"]
+    fn local_experimental_percentile_cont_groups_storage_benchmark() {
+        const ROUNDS: usize = 5;
+        const SIZE_ONLY_REPETITIONS: usize = 16;
+
+        let baseline_descriptor_bytes = size_of::<Vec<f64>>();
+        let tracking_descriptor_bytes = size_of::<AllocVec<f64, TrackingAllocator<'_>>>();
+        let tracking_allocator_bytes = size_of::<TrackingAllocator<'_>>();
+        println!(
+            "LOCAL experimental percentile_cont groups storage comparison \
+             (baseline is the real PercentileContGroupsAccumulator; manual/tracking \
+             are storage-only kernels)"
+        );
+        println!(
+            "rounds={ROUNDS} size_only_repetitions={SIZE_ONLY_REPETITIONS} \
+             per-group descriptor bytes: baseline/manual={baseline_descriptor_bytes} \
+             tracking={tracking_descriptor_bytes} \
+             tracking_allocator={tracking_allocator_bytes}"
+        );
+
+        for scenario in storage_accounting_scenarios() {
+            let scenario_name = scenario.name;
+            let batch_count = scenario.batches.len();
+            let row_count: usize = scenario
+                .batches
+                .iter()
+                .map(|batch| batch.group_indices.len())
+                .sum();
+            let group_count = scenario
+                .batches
+                .iter()
+                .map(|batch| batch.total_num_groups)
+                .max()
+                .unwrap_or(0);
+            println!(
+                "scenario={scenario_name} groups={group_count} \
+                 batches={batch_count} rows={row_count} \
+                 per_group_descriptor_bytes: baseline/manual={baseline_descriptor_bytes} \
+                 tracking={tracking_descriptor_bytes}"
+            );
+
+            let size_calls = SIZE_ONLY_REPETITIONS * batch_count;
+
+            let (baseline_update_size, baseline_bytes) = measure_update_and_size(
+                baseline_groups_accumulator,
+                &scenario.batches,
+                ROUNDS,
+            );
+            let baseline_size_only = measure_size_only(
+                baseline_groups_accumulator,
+                &scenario.batches,
+                ROUNDS,
+                SIZE_ONLY_REPETITIONS,
+            );
+            report_kernel_times(
+                "baseline",
+                batch_count,
+                baseline_update_size,
+                baseline_bytes,
+                baseline_size_only,
+                size_calls,
+            );
+
+            let (manual_update_size, manual_bytes) = measure_update_and_size(
+                ManualIncrementalGroups::new,
+                &scenario.batches,
+                ROUNDS,
+            );
+            let manual_size_only = measure_size_only(
+                ManualIncrementalGroups::new,
+                &scenario.batches,
+                ROUNDS,
+                SIZE_ONLY_REPETITIONS,
+            );
+            report_kernel_times(
+                "manual",
+                batch_count,
+                manual_update_size,
+                manual_bytes,
+                manual_size_only,
+                size_calls,
+            );
+
+            let counter = AtomicUsize::new(0);
+            let tracking_allocator = TrackingAllocator { bytes: &counter };
+            let (tracking_update_size, tracking_bytes) = measure_update_and_size(
+                move || TrackingGroups::new(tracking_allocator),
+                &scenario.batches,
+                ROUNDS,
+            );
+            assert_eq!(
+                counter.load(Ordering::Relaxed),
+                0,
+                "scenario={scenario_name} tracking bytes not released after update+size"
+            );
+            let tracking_allocator = TrackingAllocator { bytes: &counter };
+            let tracking_size_only = measure_size_only(
+                move || TrackingGroups::new(tracking_allocator),
+                &scenario.batches,
+                ROUNDS,
+                SIZE_ONLY_REPETITIONS,
+            );
+            assert_eq!(
+                counter.load(Ordering::Relaxed),
+                0,
+                "scenario={scenario_name} tracking bytes not released after size-only"
+            );
+            report_kernel_times(
+                "tracking",
+                batch_count,
+                tracking_update_size,
+                tracking_bytes,
+                tracking_size_only,
+                size_calls,
+            );
+        }
+    }
 }
