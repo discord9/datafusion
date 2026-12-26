@@ -10,7 +10,7 @@ pub mod bool_op;
 pub mod nulls;
 pub mod prim_op;
 
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
 
 use arrow::array::new_empty_array;
@@ -179,9 +179,9 @@ impl AccumulatorState {
         }
     }
 
-    /// Returns the amount of memory taken by this structure and its accumulator
+    /// Excludes the inline slot already counted in the capacity of `states`.
     fn size(&self) -> usize {
-        self.accumulator.size() + size_of_val(self) + self.indices.allocated_size()
+        self.accumulator.size() + self.indices.allocated_size()
     }
 }
 
@@ -808,6 +808,7 @@ pub(crate) fn slice_and_maybe_filter(
 
 #[cfg(test)]
 mod tests {
+    use std::mem::size_of_val;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
@@ -939,8 +940,6 @@ mod tests {
                 metric: Arc::new(CountingMetric(Arc::new(AtomicUsize::new(0)))),
             }) as Box<dyn Accumulator>)
         });
-        adapter.make_accumulators_if_needed(1)?;
-        let allocation_before_update = adapter.size();
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3, 4]));
 
         adapter.update_batch(&[Arc::clone(&values)], &[0, 0, 0, 0], None, 1)?;
@@ -951,10 +950,12 @@ mod tests {
         assert!(adapter.scratch.batch_indices.capacity() >= 4);
         let retained_scratch = adapter.scratch.allocated_size();
         assert!(retained_scratch > 0);
-        assert_eq!(
-            adapter.size(),
-            allocation_before_update + retained_indices + retained_scratch
-        );
+
+        let expected_size = adapter.states.allocated_size()
+            + size_of::<TimedAccumulator>()
+            + retained_indices
+            + retained_scratch;
+        assert_eq!(adapter.size(), expected_size);
 
         let allocation_after_first_update = adapter.size();
         adapter.update_batch(&[values], &[0, 0, 0, 0], None, 1)?;
