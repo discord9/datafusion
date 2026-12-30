@@ -1572,6 +1572,16 @@ mod tests {
         Ok(())
     }
 
+    fn utf8_routed_accumulator() -> SharedBuildAccumulator {
+        let mut acc = make_partitioned_expr_accumulator_for_test(2);
+        acc.probe_schema = Arc::new(Schema::new(vec![Field::new(
+            "probe_key",
+            DataType::Utf8,
+            false,
+        )]));
+        acc
+    }
+
     #[test]
     fn partitioned_routed_membership_retains_shared_map_leases() -> Result<()> {
         use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -1579,7 +1589,7 @@ mod tests {
         let values: ArrayRef = Arc::new(arrow::array::StringArray::from(vec!["a", "b"]));
         let (lease0, map0) = test_lease(&pool, Arc::clone(&values), 128);
         let (lease1, map1) = test_lease(&pool, Arc::clone(&values), 128);
-        let acc = make_partitioned_expr_accumulator_for_test(2);
+        let acc = utf8_routed_accumulator();
         acc.build_filter(FinalizeInput::Partitioned(vec![
             PartitionStatus::Reported(PartitionData {
                 pushdown: PushdownStrategy::Map(map0, None),
@@ -1599,10 +1609,12 @@ mod tests {
         let lookup = expr
             .downcast_ref::<HashTableLookupExpr>()
             .expect("expected merged routed lookup");
-        assert!(
-            lookup.build_key_membership(16, 4096).is_none(),
-            "a routed lookup must not expose one partition's keys as global membership"
-        );
+        let bytes = values.get_array_memory_size() * 2;
+        let membership = lookup.build_key_membership(4, bytes).unwrap();
+        assert_eq!(membership.value_count(), 4);
+        assert_eq!(membership.partitions().len(), 2);
+        assert!(lookup.build_key_membership(3, bytes).is_none());
+        assert!(lookup.build_key_membership(4, bytes - 1).is_none());
         let derived = Arc::clone(&expr)
             .with_new_children(expr.children().into_iter().cloned().collect())?;
         assert_eq!(pool.reserved(), 256);
@@ -1622,12 +1634,14 @@ mod tests {
     fn partitioned_routed_skips_lease_for_copied_in_list_map() -> Result<()> {
         use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
-        let map_values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let map_values: ArrayRef =
+            Arc::new(arrow::array::StringArray::from(vec!["a", "b"]));
         let (map_lease, map) = test_lease(&pool, Arc::clone(&map_values), 128);
-        let in_list_values: ArrayRef = Arc::new(Int32Array::from(vec![3, 4]));
+        let in_list_values: ArrayRef =
+            Arc::new(arrow::array::StringArray::from(vec!["c", "d"]));
         let (in_list_lease, _in_list_map) =
             test_lease(&pool, Arc::clone(&in_list_values), 256);
-        let acc = make_partitioned_expr_accumulator_for_test(2);
+        let acc = utf8_routed_accumulator();
         acc.build_filter(FinalizeInput::Partitioned(vec![
             PartitionStatus::Reported(PartitionData {
                 pushdown: PushdownStrategy::Map(map, None),

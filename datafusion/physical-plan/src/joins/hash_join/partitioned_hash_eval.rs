@@ -438,9 +438,8 @@ impl HashTableLookupExpr {
     ///
     /// * the lookup must carry a real build lease. Lookups built with
     ///   [`HashTableLookupExpr::new`] (tests, deserialized plans) have no build
-    ///   data, so their membership is deliberately unavailable; routed lookups
-    ///   span several build partitions, so they expose no single partition's
-    ///   keys as global membership;
+    ///   data, so their membership is deliberately unavailable. A routed lookup
+    ///   must cover every non-empty partition with a lease;
     /// * the join key must be exactly one column, and the lease must hold exactly
     ///   one evaluated key array for it;
     /// * that array must be non-dictionary `Utf8`. `Utf8View`, `LargeUtf8`,
@@ -470,29 +469,47 @@ impl HashTableLookupExpr {
         max_values: usize,
         max_bytes: usize,
     ) -> Option<LookupBuildKey<'_>> {
-        if !matches!(self.lookup, Lookup::Single(_)) {
-            return None;
-        }
-        let lease = self.build_lease.as_ref()?;
-        // Only a single-column key can be written as `column IN (...)`.
         let [key] = self.on_columns.as_slice() else {
             return None;
         };
-        let [values] = lease.values.as_slice() else {
-            return None;
+        let leases = match &self.lookup {
+            Lookup::Single(_) => std::slice::from_ref(self.build_lease.as_ref()?),
+            Lookup::Routed {
+                maps, build_leases, ..
+            } => {
+                // A copied IN-list map has no lease. Omitting even one such map
+                // from the union would reject probe rows with real matches.
+                if build_leases.is_empty()
+                    || maps.iter().flatten().count() != build_leases.len()
+                {
+                    return None;
+                }
+                build_leases.as_ref()
+            }
         };
-        if values.data_type() != &DataType::Utf8 {
-            return None;
+        let mut value_count = 0usize;
+        let mut bytes = 0usize;
+        for lease in leases {
+            let [values] = lease.values.as_slice() else {
+                return None;
+            };
+            if values.data_type() != &DataType::Utf8
+                || values.is_empty()
+                || values.null_count() != 0
+            {
+                return None;
+            }
+            value_count = value_count.checked_add(values.len())?;
+            bytes = bytes.checked_add(values.get_array_memory_size())?;
+            if value_count > max_values || bytes > max_bytes {
+                return None;
+            }
         }
-        // An empty build has no membership, and NULL build keys match nothing
-        // via `IN` yet may match via `NULL`-equal joins: fail open instead.
-        if values.is_empty() || values.null_count() != 0 {
-            return None;
-        }
-        if values.len() > max_values || values.get_array_memory_size() > max_bytes {
-            return None;
-        }
-        Some(LookupBuildKey { key, values })
+        Some(LookupBuildKey {
+            key,
+            leases,
+            value_count,
+        })
     }
 
     /// Membership of each row of `keys` in the hash table of its routed partition.
@@ -552,14 +569,13 @@ impl HashTableLookupExpr {
 
 /// Bounded, read-only build-side membership of a [`HashTableLookupExpr`].
 ///
-/// Both references borrow from the build data the lookup's lease keeps alive;
+/// Borrows all build partitions from the lookup without copying their keys;
 /// see [`HashTableLookupExpr::build_key_membership`] for the exact contract.
-#[derive(Debug)]
 pub struct LookupBuildKey<'a> {
     /// Probe-side key expression the membership applies to.
     key: &'a PhysicalExprRef,
-    /// Build-side key values, one entry per build row.
-    values: &'a ArrayRef,
+    leases: &'a [Arc<super::exec::JoinBuildData>],
+    value_count: usize,
 }
 
 impl<'a> LookupBuildKey<'a> {
@@ -568,9 +584,14 @@ impl<'a> LookupBuildKey<'a> {
         self.key
     }
 
-    /// The build-side key values, in build order and without duplicates removed.
-    pub fn values(&self) -> &'a ArrayRef {
-        self.values
+    /// Total number of build rows, including duplicates.
+    pub fn value_count(&self) -> usize {
+        self.value_count
+    }
+
+    /// One validated key array per non-empty partition, in partition order.
+    pub fn partitions(&self) -> impl ExactSizeIterator<Item = &'a ArrayRef> {
+        self.leases.iter().map(|lease| &lease.values[0])
     }
 }
 
@@ -1381,7 +1402,9 @@ mod tests {
         assert_eq!(membership.key().to_string(), key.to_string());
         assert_eq!(
             membership
-                .values()
+                .partitions()
+                .next()
+                .unwrap()
                 .as_any()
                 .downcast_ref::<arrow::array::StringArray>(),
             values.as_any().downcast_ref::<arrow::array::StringArray>()
@@ -1391,7 +1414,7 @@ mod tests {
         // expression (and therefore the lease) is alive.
         let kept = Arc::new(lookup);
         assert_eq!(
-            kept.build_key_membership(16, 4096).unwrap().values().len(),
+            kept.build_key_membership(16, 4096).unwrap().value_count(),
             2
         );
     }
