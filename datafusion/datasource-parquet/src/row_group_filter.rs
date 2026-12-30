@@ -1009,6 +1009,114 @@ mod tests {
     }
 
     #[test]
+    fn null_in_list_under_not_does_not_prove_full_match() {
+        use arrow::array::Int32Array;
+        use arrow::record_batch::RecordBatch;
+        use bytes::Bytes;
+        use datafusion_physical_expr::expressions::{
+            NotExpr, col as physical_col, in_list, lit as physical_lit,
+        };
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use parquet::file::properties::WriterProperties;
+
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("c1", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![100, 1000]))],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .set_bloom_filter_enabled(false)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(properties))
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let bytes = Bytes::from(bytes);
+        let metadata = Arc::clone(
+            ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+                .unwrap()
+                .metadata(),
+        );
+        let column = physical_col("c1", &schema).unwrap();
+        let mut list = (0..21)
+            .map(|value| physical_lit(ScalarValue::Int32(Some(value))))
+            .collect::<Vec<_>>();
+        list.push(physical_lit(ScalarValue::Int32(None)));
+        let in_list = in_list(Arc::clone(&column), list, &false, &schema).unwrap();
+        let not_in: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(in_list));
+        let at_least_100: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&column),
+            Operator::GtEq,
+            physical_lit(ScalarValue::Int32(Some(100))),
+        ));
+        let thousand: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            column,
+            Operator::Eq,
+            physical_lit(ScalarValue::Int32(Some(1000))),
+        ));
+        // At c1=100, the first arm is UNKNOWN and the second is false.
+        // At c1=1000, the second arm is true, so LIMIT must not discard it.
+        let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(not_in, Operator::And, at_least_100)),
+            Operator::Or,
+            thousand,
+        ));
+        let pruning_predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .with_max_in_list_size(32)
+            .try_build(Arc::clone(&predicate))
+            .unwrap();
+        assert!(pruning_predicate.can_be_inverted_for_full_match());
+        let metrics = parquet_file_metrics();
+        let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(2));
+        row_groups.prune_by_statistics_with_metadata(
+            &schema,
+            &metadata,
+            &pruning_predicate,
+            &metrics,
+        );
+        let full_match_flags = row_groups.is_fully_matched().clone();
+        row_groups.prune_by_limit(1, metadata.row_groups(), &metrics);
+        let selected = row_groups.row_group_indexes().collect::<Vec<_>>();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .with_row_groups(selected.clone())
+            .build()
+            .unwrap();
+        let matching_values = reader
+            .flat_map(|batch| {
+                let batch = batch.unwrap();
+                let filter = predicate
+                    .evaluate(&batch)
+                    .unwrap()
+                    .into_array(batch.num_rows())
+                    .unwrap();
+                let filter = filter.as_any().downcast_ref::<BooleanArray>().unwrap();
+                let filtered =
+                    arrow::compute::filter_record_batch(&batch, filter).unwrap();
+                filtered
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            (full_match_flags, selected, matching_values),
+            (vec![false, false], vec![0, 1], vec![1000]),
+            "UNKNOWN from NOT IN with a NULL member must not prove a full match"
+        );
+    }
+
+    #[test]
     fn prune_by_limit_preserves_row_selection() {
         let field = PrimitiveTypeField::new("c1", PhysicalType::INT32);
         let schema_descr = get_test_schema_descr(vec![field]);

@@ -55,4 +55,6 @@ pub(crate) fn build_inverted_predicate(
         .with_max_in_list_size(predicate.max_in_list_size())
         .try_build(inverted_expr)
         .ok()
+        // Inversion can expose filter-only rewrites that conflate FALSE and UNKNOWN.
+        .filter(PruningPredicate::can_be_inverted_for_full_match)
 }
