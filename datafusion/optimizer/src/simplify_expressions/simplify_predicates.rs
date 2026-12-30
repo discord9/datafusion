@@ -16,11 +16,10 @@
 
 use super::utils::{is_false, is_null};
 use datafusion_common::{Column, DataFusionError, Result, ScalarValue, internal_err};
-use datafusion_expr::utils::{
-    conjunction, disjunction, split_binary_owned, split_conjunction_owned,
-};
+use datafusion_expr::utils::{conjunction, split_binary_owned, split_conjunction_owned};
 use datafusion_expr::{BinaryExpr, Expr, Operator, lit};
 use indexmap::IndexSet;
+use itertools::Itertools;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -141,7 +140,11 @@ fn simplify_disjunction(
             branches.push(branch);
         }
     }
-    Ok(disjunction(branches).unwrap_or_else(|| lit(false)))
+    // Do not turn balanced scan predicates into linear-depth trees during pushdown.
+    Ok(branches
+        .into_iter()
+        .tree_reduce(Expr::or)
+        .unwrap_or_else(|| lit(false)))
 }
 
 fn is_column_comparison(expr: &Expr) -> bool {
@@ -498,6 +501,15 @@ mod tests {
     use super::*;
     use arrow::datatypes::DataType;
     use datafusion_expr::{cast, col, lit};
+
+    #[test]
+    fn preserves_balanced_range_disjunction() -> Result<()> {
+        // A left fold would turn a logarithmic-depth scan predicate into a linear chain.
+        let window = |n: i32| col("ts").gt(lit(n)).and(col("ts").lt(lit(n + 2)));
+        let ranges = window(0).or(window(3)).or(window(6).or(window(9)));
+        assert_eq!(simplify_predicates(vec![ranges.clone()])?, vec![ranges]);
+        Ok(())
+    }
 
     #[test]
     fn test_context_budget_exhaustion_is_conservative() -> Result<()> {
