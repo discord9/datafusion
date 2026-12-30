@@ -1115,7 +1115,12 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                 // a real Result rather than panicking.
                 let fresh = Self::build_group_columns(&self.schema)?;
                 let group_values = mem::replace(&mut self.group_values, fresh);
-
+                self.map.clear();
+                if !STREAMING {
+                    self.group_index_lists.clear();
+                    self.emit_group_index_list_buffer.clear();
+                    self.vectorized_operation_buffers.clear();
+                }
                 group_values
                     .into_iter()
                     .map(|v| v.build())
@@ -1304,6 +1309,33 @@ mod tests {
     use super::{
         GroupIndexView, group_column_supported_type, make_group_column, supported_schema,
     };
+
+    #[test]
+    fn dictionary_group_values_are_reusable_after_emit() -> Result<()> {
+        use arrow::array::DictionaryArray;
+        use arrow::datatypes::UInt32Type;
+
+        let tags: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![0, 1, 0]),
+            Arc::new(StringArray::from(vec!["a", "b"])),
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tag",
+            tags.data_type().clone(),
+            false,
+        )]));
+        let mut batch = GroupValuesColumn::<false>::try_new(Arc::clone(&schema))?;
+        let mut streaming = GroupValuesColumn::<true>::try_new(schema)?;
+        for values in [&mut batch as &mut dyn GroupValues, &mut streaming] {
+            for _ in 0..2 {
+                let mut groups = Vec::new();
+                values.intern(std::slice::from_ref(&tags), &mut groups)?;
+                assert_eq!(groups, [0, 1, 0]);
+                assert_eq!(values.emit(EmitTo::All)?[0].len(), 2);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn collision_emit_and_vectorized_buffers_retain_capacity() -> Result<()> {
