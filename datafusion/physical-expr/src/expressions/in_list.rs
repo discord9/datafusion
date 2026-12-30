@@ -45,6 +45,8 @@ pub struct InListExpr {
     list: Vec<Arc<dyn PhysicalExpr>>,
     negated: bool,
     static_filter: Option<StaticFilterRef>,
+    // Opaque lease for producer-owned buffers referenced by join-created lists.
+    producer_lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Debug for InListExpr {
@@ -164,7 +166,25 @@ impl InListExpr {
             list,
             negated,
             static_filter,
+            producer_lease: None,
         }
+    }
+
+    /// Retain an existing producer's reservation while this expression can
+    /// reference its buffers.
+    #[doc(hidden)]
+    pub fn with_producer_lease(
+        mut self,
+        lease: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        self.producer_lease = Some(lease);
+        self
+    }
+
+    /// Haystack array kept alive by the static filter, if it stores one.
+    #[doc(hidden)]
+    pub fn retained_array(&self) -> Option<&ArrayRef> {
+        self.static_filter.as_ref()?.retained_array()
     }
 
     /// Input expression
@@ -464,12 +484,14 @@ impl PhysicalExpr for InListExpr {
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         // assume the static_filter will not change during the rewrite process
-        Ok(Arc::new(InListExpr::new(
+        let mut remapped = InListExpr::new(
             Arc::clone(&children[0]),
             children[1..].to_vec(),
             self.negated,
             self.static_filter.as_ref().map(Arc::clone),
-        )))
+        );
+        remapped.producer_lease.clone_from(&self.producer_lease);
+        Ok(Arc::new(remapped))
     }
 
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -501,6 +523,7 @@ impl PhysicalExpr for InListExpr {
             negated,
             // Lookup set rebuilt from `list` by `try_new` on decode.
             static_filter: _,
+            producer_lease: _,
         } = self;
 
         Ok(Some(protobuf::PhysicalExprNode {

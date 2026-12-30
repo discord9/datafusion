@@ -7,7 +7,7 @@
 use std::{fmt::Display, hash::Hash, sync::Arc};
 
 use arrow::{
-    array::{ArrayRef, BooleanArray, BooleanBufferBuilder, UInt64Array},
+    array::{Array, ArrayRef, BooleanArray, BooleanBufferBuilder, UInt64Array},
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
@@ -269,6 +269,8 @@ pub struct HashTableLookupExpr {
     random_state: SeededRandomState,
     /// Map(s) to check against
     lookup: Lookup,
+    /// Retain the build reservation as long as the published map is retained.
+    build_lease: Option<Arc<super::exec::JoinBuildData>>,
     /// Description for display
     description: String,
     /// Shared pruning-only view of the build side's key range
@@ -287,6 +289,8 @@ enum Lookup {
     Routed {
         router: PartitionRouter,
         maps: Arc<[Option<Arc<Map>>]>,
+        /// Build reservations of the maps that are shared with the build side.
+        build_leases: Arc<[Arc<super::exec::JoinBuildData>]>,
     },
 }
 
@@ -388,6 +392,7 @@ impl HashTableLookupExpr {
                 Lookup::Routed {
                     router,
                     maps: maps.into(),
+                    build_leases: Arc::from([]),
                 }
             }
         };
@@ -395,14 +400,99 @@ impl HashTableLookupExpr {
             on_columns,
             random_state,
             lookup,
+            build_lease: None,
             description,
             pruning_bitmap,
         })
     }
 
+    pub(super) fn with_build_lease(
+        mut self,
+        lease: Option<Arc<super::exec::JoinBuildData>>,
+    ) -> Self {
+        self.build_lease = lease;
+        self
+    }
+
+    pub(super) fn with_routed_build_leases(
+        mut self,
+        leases: Vec<Arc<super::exec::JoinBuildData>>,
+    ) -> Self {
+        if let Lookup::Routed { build_leases, .. } = &mut self.lookup {
+            *build_leases = leases.into();
+        } else {
+            debug_assert!(leases.is_empty());
+        }
+        self
+    }
+
     /// Which parts of this build side's key range hold keys, for container pruning.
     pub fn pruning_bitmap(&self) -> Option<&Arc<KeyRangeBitmap>> {
         self.pruning_bitmap.as_ref()
+    }
+
+    /// Read-only view of the build-side membership this lookup checks rows against.
+    ///
+    /// Returns `None` unless the membership can be exposed exactly as a bounded,
+    /// single-column UTF-8 value list:
+    ///
+    /// * the lookup must carry a real build lease. Lookups built with
+    ///   [`HashTableLookupExpr::new`] (tests, deserialized plans) have no build
+    ///   data, so their membership is deliberately unavailable; routed lookups
+    ///   span several build partitions, so they expose no single partition's
+    ///   keys as global membership;
+    /// * the join key must be exactly one column, and the lease must hold exactly
+    ///   one evaluated key array for it;
+    /// * that array must be non-dictionary `Utf8`. `Utf8View`, `LargeUtf8`,
+    ///   dictionary encodings, numeric, decimal, float and every other type are
+    ///   rejected: the membership is meant for predicates that must agree with
+    ///   join equality, and e.g. signed zero or dictionary key domains would
+    ///   need a different representation;
+    /// * the array must be non-empty, NULL-free (an `IN` list cannot express
+    ///   `NULL` equality, so a NULL key would turn into a narrower predicate),
+    ///   and within the caller's `max_values` / `max_bytes` bounds.
+    ///
+    /// This is a read-only accessor for consumers that re-encode the membership
+    /// predicate elsewhere; it does not change how the lookup evaluates rows.
+    ///
+    /// # Ownership and lifetime
+    ///
+    /// The returned references borrow from the immutable
+    /// [`JoinBuildData`](super::exec::JoinBuildData) that the expression's lease
+    /// keeps alive. Published build data is never mutated, the build reservation
+    /// (and therefore the underlying buffers) stays charged for as long as the
+    /// published map is reachable, and `with_new_children` propagates the same
+    /// lease to derived expressions. Every borrow is therefore valid for the
+    /// lifetime of `&self` and observes one fixed build side: the same arrays
+    /// the lookup's map was built from.
+    pub fn build_key_membership(
+        &self,
+        max_values: usize,
+        max_bytes: usize,
+    ) -> Option<LookupBuildKey<'_>> {
+        if !matches!(self.lookup, Lookup::Single(_)) {
+            return None;
+        }
+        let lease = self.build_lease.as_ref()?;
+        // Only a single-column key can be written as `column IN (...)`.
+        let [key] = self.on_columns.as_slice() else {
+            return None;
+        };
+        let [values] = lease.values.as_slice() else {
+            return None;
+        };
+        if values.data_type() != &DataType::Utf8 {
+            return None;
+        }
+        // An empty build has no membership, and NULL build keys match nothing
+        // via `IN` yet may match via `NULL`-equal joins: fail open instead.
+        if values.is_empty() || values.null_count() != 0 {
+            return None;
+        }
+        if values.len() > max_values || values.get_array_memory_size() > max_bytes {
+            return None;
+        }
+        Some(LookupBuildKey { key, values })
     }
 
     /// Membership of each row of `keys` in the hash table of its routed partition.
@@ -459,6 +549,31 @@ impl HashTableLookupExpr {
         })
     }
 }
+
+/// Bounded, read-only build-side membership of a [`HashTableLookupExpr`].
+///
+/// Both references borrow from the build data the lookup's lease keeps alive;
+/// see [`HashTableLookupExpr::build_key_membership`] for the exact contract.
+#[derive(Debug)]
+pub struct LookupBuildKey<'a> {
+    /// Probe-side key expression the membership applies to.
+    key: &'a PhysicalExprRef,
+    /// Build-side key values, one entry per build row.
+    values: &'a ArrayRef,
+}
+
+impl<'a> LookupBuildKey<'a> {
+    /// The single probe-side key expression of the lookup.
+    pub fn key(&self) -> &'a PhysicalExprRef {
+        self.key
+    }
+
+    /// The build-side key values, in build order and without duplicates removed.
+    pub fn values(&self) -> &'a ArrayRef {
+        self.values
+    }
+}
+
 impl std::fmt::Debug for HashTableLookupExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let cols = self
@@ -470,7 +585,7 @@ impl std::fmt::Debug for HashTableLookupExpr {
         let seed = self.random_state.seed();
         match &self.lookup {
             Lookup::Single(_) => write!(f, "{}({cols}, [{seed}])", self.description),
-            Lookup::Routed { router, maps } => {
+            Lookup::Routed { router, maps, .. } => {
                 let router = match router.seed() {
                     Some(routing_seed) => format!("hash [{routing_seed}]"),
                     None => "range".to_string(),
@@ -539,6 +654,7 @@ impl PhysicalExpr for HashTableLookupExpr {
             on_columns: children,
             random_state: self.random_state.clone(),
             lookup: self.lookup.clone(),
+            build_lease: self.build_lease.clone(),
             description: self.description.clone(),
             pruning_bitmap: self.pruning_bitmap.clone(),
         }))
@@ -569,7 +685,7 @@ impl PhysicalExpr for HashTableLookupExpr {
                     Ok(ColumnarValue::Array(Arc::new(array)))
                 }
             },
-            Lookup::Routed { router, maps } => {
+            Lookup::Routed { router, maps, .. } => {
                 let array = self.evaluate_routed(&join_keys, router, maps)?;
                 Ok(ColumnarValue::Array(Arc::new(array)))
             }
@@ -592,6 +708,7 @@ impl PhysicalExpr for HashTableLookupExpr {
             on_columns: _,
             random_state: _,
             lookup: _,
+            build_lease: _,
             description: _,
             pruning_bitmap: _,
         } = self;
@@ -639,6 +756,7 @@ fn evaluate_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::joins::hash_join::exec::JoinBuildData;
     use crate::joins::join_hash_map::JoinHashMapU32;
     use datafusion_common::ScalarValue;
     use datafusion_physical_expr::expressions::Column;
@@ -1218,5 +1336,168 @@ mod tests {
             run_routed_lookup_scenario(seed)?;
         }
         Ok(())
+    }
+
+    fn test_build_lease(
+        values: Vec<ArrayRef>,
+        columns: Vec<ArrayRef>,
+    ) -> (Arc<JoinBuildData>, Arc<Map>) {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        crate::joins::hash_join::exec::test_build_lease(&pool, values, columns, 0)
+    }
+
+    fn utf8_values(values: &[&str]) -> ArrayRef {
+        Arc::new(arrow::array::StringArray::from(values.to_vec()))
+    }
+
+    fn lookup_with_lease(
+        on_columns: Vec<PhysicalExprRef>,
+        lease: Arc<JoinBuildData>,
+        map: Arc<Map>,
+    ) -> HashTableLookupExpr {
+        HashTableLookupExpr::new(
+            on_columns,
+            SeededRandomState::with_seed(1),
+            None,
+            vec![Some(map)],
+            "lookup".to_string(),
+            None,
+        )
+        .unwrap()
+        .with_build_lease(Some(lease))
+    }
+
+    #[test]
+    fn build_key_membership_exposes_utf8_build_values_of_a_real_lease() {
+        let values = utf8_values(&["trace-a", "trace-b"]);
+        let (lease, map) =
+            test_build_lease(vec![Arc::clone(&values)], vec![Arc::clone(&values)]);
+        let key: PhysicalExprRef = Arc::new(Column::new("trace_id", 0));
+        let lookup = lookup_with_lease(vec![Arc::clone(&key)], lease, map);
+
+        let membership = lookup.build_key_membership(16, 4096).unwrap();
+        assert_eq!(membership.key().to_string(), key.to_string());
+        assert_eq!(
+            membership
+                .values()
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>(),
+            values.as_any().downcast_ref::<arrow::array::StringArray>()
+        );
+
+        // The borrow is tied to the expression, so it stays valid while the
+        // expression (and therefore the lease) is alive.
+        let kept = Arc::new(lookup);
+        assert_eq!(
+            kept.build_key_membership(16, 4096).unwrap().values().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn build_key_membership_is_none_without_a_build_lease() {
+        let values = utf8_values(&["trace-a"]);
+        let (lease, map) =
+            test_build_lease(vec![Arc::clone(&values)], vec![Arc::clone(&values)]);
+        let lookup = HashTableLookupExpr::new(
+            vec![Arc::new(Column::new("trace_id", 0))],
+            SeededRandomState::with_seed(1),
+            None,
+            vec![Some(map)],
+            "lookup".to_string(),
+            None,
+        )
+        .unwrap();
+
+        assert!(lookup.build_key_membership(16, 4096).is_none());
+        drop(lease);
+    }
+
+    #[test]
+    fn build_key_membership_is_none_for_composite_keys() {
+        let values = utf8_values(&["trace-a"]);
+        let (lease, map) =
+            test_build_lease(vec![Arc::clone(&values)], vec![Arc::clone(&values)]);
+        let lookup = lookup_with_lease(
+            vec![
+                Arc::new(Column::new("trace_id", 0)),
+                Arc::new(Column::new("host", 1)),
+            ],
+            lease,
+            map,
+        );
+
+        assert!(lookup.build_key_membership(16, 4096).is_none());
+    }
+
+    #[test]
+    fn build_key_membership_is_none_for_unsupported_key_types() {
+        // Numeric keys, `Utf8View` and dictionary keys are all out of scope: an
+        // exact `IN` list would need a different value domain.
+        let int_values: ArrayRef = Arc::new(arrow::array::Int32Array::from(vec![1, 2]));
+        let dictionary_values: ArrayRef = Arc::new(arrow::array::DictionaryArray::<
+            arrow::datatypes::Int32Type,
+        >::from_iter([
+            "trace-a", "trace-b",
+        ]));
+        let view_values: ArrayRef = Arc::new(arrow::array::StringViewArray::from(vec![
+            "trace-a", "trace-b",
+        ]));
+
+        for values in [int_values, dictionary_values, view_values] {
+            let (lease, map) =
+                test_build_lease(vec![Arc::clone(&values)], vec![Arc::clone(&values)]);
+            let lookup =
+                lookup_with_lease(vec![Arc::new(Column::new("trace_id", 0))], lease, map);
+            assert!(
+                lookup.build_key_membership(16, 4096).is_none(),
+                "unexpected membership for {:?}",
+                lookup.children()[0].data_type(&Schema::empty()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn build_key_membership_is_none_for_empty_null_or_oversized_values() {
+        // Empty build side.
+        let empty = utf8_values(&[]);
+        let (empty_lease, empty_map) =
+            test_build_lease(vec![Arc::clone(&empty)], vec![Arc::clone(&empty)]);
+        assert!(
+            lookup_with_lease(
+                vec![Arc::new(Column::new("trace_id", 0))],
+                empty_lease,
+                empty_map,
+            )
+            .build_key_membership(16, 4096)
+            .is_none()
+        );
+
+        // NULL build keys cannot be expressed as `IN` membership.
+        let with_null: ArrayRef =
+            Arc::new(arrow::array::StringArray::from(vec![Some("trace-a"), None]));
+        let (null_lease, null_map) =
+            test_build_lease(vec![Arc::clone(&with_null)], vec![Arc::clone(&with_null)]);
+        assert!(
+            lookup_with_lease(
+                vec![Arc::new(Column::new("trace_id", 0))],
+                null_lease,
+                null_map,
+            )
+            .build_key_membership(16, 4096)
+            .is_none()
+        );
+
+        // Value count and byte bounds are enforced by the caller.
+        let values = utf8_values(&["trace-a", "trace-b"]);
+        let (lease, map) =
+            test_build_lease(vec![Arc::clone(&values)], vec![Arc::clone(&values)]);
+        let lookup =
+            lookup_with_lease(vec![Arc::new(Column::new("trace_id", 0))], lease, map);
+        assert!(lookup.build_key_membership(1, 4096).is_none());
+        assert!(lookup.build_key_membership(16, 8).is_none());
+        assert!(lookup.build_key_membership(16, 4096).is_some());
     }
 }

@@ -25,6 +25,8 @@ use datafusion_execution::memory_pool::MemoryPool;
 /// nested build columns remain unsupported. UTF-8 and fixed-size binary keys
 /// use hash-table membership filters instead of copying range or IN-list values.
 pub struct PreparedHashJoinBuild {
+    // Membership may retain build buffers; drop it before the build reservation.
+    membership: PushdownStrategy,
     build: Arc<JoinBuildData>,
     keys: Vec<usize>,
     null_equality: NullEquality,
@@ -45,7 +47,7 @@ impl fmt::Debug for PreparedHashJoinBuild {
 impl PreparedHashJoinBuild {
     /// Return the retained build reservation, excluding all per-probe state.
     pub fn reserved_bytes(&self) -> usize {
-        self.build.reservation.size()
+        self.build.reservation.size() + self.membership.bitmap_reserved_bytes()
     }
 
     /// Return the complete build row count, including duplicate and null keys.
@@ -61,6 +63,8 @@ impl PreparedHashJoinBuild {
             not_in: None,
             visited_indices_bitmap: Mutex::new(BooleanBufferBuilder::new(0)),
             probe_completion: ProbeCompletion::new(probe_threads),
+            membership: self.membership.clone(),
+            _visited_reservation: self.build.reservation.new_empty(),
         }
     }
 
@@ -186,6 +190,7 @@ impl HashJoinExec {
         )
         .await?;
         Ok(Arc::new(PreparedHashJoinBuild {
+            membership: data.membership,
             build: data.build,
             keys,
             null_equality: self.null_equality,
